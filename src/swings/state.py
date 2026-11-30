@@ -6,7 +6,7 @@ import os
 import sqlite3
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import IO
@@ -206,10 +206,22 @@ class Store:
 
     def backup(self, destination: Path) -> None:
         """Create a consistent SQLite snapshot, including committed WAL data."""
+        self.snapshot(self.path, destination)
+
+    @staticmethod
+    def snapshot(source: Path, destination: Path) -> None:
+        """Snapshot an existing live SQLite file read-only without owning its writer lease."""
+        if not source.is_file():
+            raise ValueError("Source database does not exist")
         descriptor = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(descriptor)
-        with self.connection() as source, sqlite3.connect(destination) as target:
-            source.backup(target)
+        with (
+            closing(sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)) as reader,
+            closing(sqlite3.connect(destination)) as target,
+        ):
+            reader.backup(target)
+            if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise ValueError("Snapshot integrity check failed")
 
     @staticmethod
     def restore(snapshot: Path, destination: Path) -> None:
@@ -219,8 +231,8 @@ class Store:
         descriptor = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(descriptor)
         with (
-            sqlite3.connect(f"{snapshot.as_uri()}?mode=ro", uri=True) as source,
-            sqlite3.connect(destination) as target,
+            closing(sqlite3.connect(f"{snapshot.resolve().as_uri()}?mode=ro", uri=True)) as source,
+            closing(sqlite3.connect(destination)) as target,
         ):
             if source.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise ValueError("Snapshot integrity check failed")

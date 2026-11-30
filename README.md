@@ -20,3 +20,31 @@ notifications default **off**, including staging. No silent provider substitutio
 Checks: `uv run ruff check src tests`, `uv run ruff format --check src tests`,
 `uv run mypy src/swings`, `uv run pytest`. Default tests use synthetic inputs,
 fake HTTP boundaries and temporary local SQLite, never live credentials.
+
+## Research behavior
+
+The authenticated UI manages manual standard long positions, rules, watchlist,
+dated earnings/assumptions, scenario calculators and explained partial scans.
+Saved premium targets/stops use entered per-share cost; candidates use midpoint.
+IV/Greeks use dividend-aware European BSM, explicitly an approximation for American
+options. Theta is per calendar day; vega is per volatility point. Forward scenarios
+default to five calendar days, with a separate five-trading-session alternative.
+The four-point IV drop never raises the original IV through its floor.
+
+Comparable daily 30-day ATM call IV is collected going forward. Six-month rank/
+percentile stay unavailable while coverage warms. Earnings knowledge is dated;
+unknown metadata, stale prices and unsupported trading rules fail closed.
+Alerts use verified fresh bids, not model/midpoint substitutes, and never place orders.
+
+## Delivery and operations
+
+Immutable events survive restart. Only matching durable Hermes delivered receipts
+clear them; pending/failed/expired/dead-letter/uncertain states remain visible.
+Crash after external acceptance can duplicate on retry; this is not exactly-once.
+Automatic sending additionally requires a deliberate synthetic receipt and a separate
+operator confirmation of its visible message, private audience and applicable rights.
+
+See [Operations](docs/OPERATIONS.md) for private deployment gates, protected secrets,
+receiver patch/rollback, model limits, diagnostics and consistent backup/restore.
+The application is implemented locally; repository/registry bootstrap and actual
+homelab activation remain operator-controlled.

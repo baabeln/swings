@@ -73,6 +73,12 @@ def main() -> None:
     capability = commands.add_parser("capability")
     capability.add_argument("--symbol", default="SPY")
     capability.add_argument("--confirm-rights", action="store_true", required=True)
+    backup = commands.add_parser("backup")
+    backup.add_argument("--database", type=Path, required=True)
+    backup.add_argument("--output", type=Path, required=True)
+    restore = commands.add_parser("restore")
+    restore.add_argument("--snapshot", type=Path, required=True)
+    restore.add_argument("--output", type=Path, required=True)
     for name in ("notification-test", "notification-accept"):
         notification = commands.add_parser(name)
         notification.add_argument("--confirm-rights", action="store_true", required=True)
@@ -89,7 +95,13 @@ def main() -> None:
             parser.error("Passwords do not match")
         descriptor = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w") as stream:
-            stream.write(f"SWINGS_PASSWORD_HASH={PasswordHasher().hash(value)}\n")
+            stream.write(f"SWINGS_PASSWORD_HASH='{PasswordHasher().hash(value)}'\n")
+        return
+    if args.command == "backup":
+        Store.snapshot(args.database, args.output)
+        return
+    if args.command == "restore":
+        Store.restore(args.snapshot, args.output)
         return
     config = Config.from_env()
     if args.command == "capability":

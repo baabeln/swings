@@ -1,0 +1,700 @@
+diff --git a/gateway/platforms/webhook.py b/gateway/platforms/webhook.py
+index 115b22d19..d0802bd01 100644
+--- a/gateway/platforms/webhook.py
++++ b/gateway/platforms/webhook.py
+@@ -108,6 +108,7 @@ class WebhookAdapter(BasePlatformAdapter):
+         self._dynamic_routes_mtime: float = 0.0
+         self._routes: Dict[str, dict] = dict(self._static_routes)
+         self._runner = None
++        self._receipt_store = None
+ 
+         # Delivery info keyed by session chat_id.
+         #
+@@ -149,6 +150,12 @@ class WebhookAdapter(BasePlatformAdapter):
+         # Validate routes at startup — secret is required per route
+         for name, route in self._routes.items():
+             secret = route.get("secret", self._global_secret)
++            if route.get("durable_receipts"):
++                from gateway.platforms.webhook_receipts import ReceiptStore, validate_route
++
++                validate_route(name, route, secret, static=name in self._static_routes)
++                if self._receipt_store is None:
++                    self._receipt_store = ReceiptStore()
+             if not secret:
+                 raise ValueError(
+                     f"[webhook] Route '{name}' has no HMAC secret. "
+@@ -351,6 +358,11 @@ class WebhookAdapter(BasePlatformAdapter):
+                 {"error": f"Unknown route: {route_name}"}, status=404
+             )
+ 
++        if route_config.get("durable_receipts"):
++            from gateway.platforms.webhook_receipts import handle_notification
++
++            return await handle_notification(self, request, route_name, route_config)
++
+         # ── Auth-before-body ─────────────────────────────────────
+         # Check Content-Length before reading the full payload.
+         content_length = request.content_length or 0
+diff --git a/gateway/platforms/webhook_receipts.py b/gateway/platforms/webhook_receipts.py
+new file mode 100644
+index 000000000..a8df99d68
+--- /dev/null
++++ b/gateway/platforms/webhook_receipts.py
+@@ -0,0 +1,289 @@
++"""Opt-in version-one literal notifications with durable at-least-once receipts."""
++
++import asyncio
++import hashlib
++import hmac
++import json
++import logging
++import math
++import re
++import sqlite3
++import time
++import uuid
++from contextlib import contextmanager
++from datetime import datetime, timezone
++from pathlib import Path
++from typing import TYPE_CHECKING, Iterator
++
++from aiohttp import web
++
++from hermes_constants import get_hermes_home
++
++if TYPE_CHECKING:
++    from gateway.platforms.webhook import WebhookAdapter
++
++logger = logging.getLogger(__name__)
++SEND_TIMEOUT = 30
++LEASE_SECONDS = 45
++RETENTION_SECONDS = 7 * 86400
++_FIELDS = {
++    "schema_version", "event_id", "occurred_at", "expires_at", "environment", "text",
++}
++
++
++def valid_event_id(value: object) -> str | None:
++    """Accept only a canonical environment-prefixed UUID."""
++    if not isinstance(value, str) or ":" not in value:
++        return None
++    environment, identifier = value.split(":", 1)
++    try:
++        canonical = str(uuid.UUID(identifier))
++    except ValueError:
++        return None
++    return value if environment in {"production", "staging"} and identifier == canonical else None
++
++
++def validate_route(name: str, route: dict, secret: str, *, static: bool) -> None:
++    """Reject unsafe durable configuration before binding or accepting a request."""
++    environment = route.get("environment")
++    expected = {"production": "swings-alerts", "staging": "swings-alerts-staging"}
++    extra = route.get("deliver_extra")
++    if (
++        not static
++        or route.get("durable_receipts") is not True
++        or not isinstance(environment, str)
++        or expected.get(environment) != name
++        or route.get("deliver_only") is not True
++        or route.get("deliver") != "discord"
++        or not isinstance(secret, str)
++        or len(secret) < 32
++        or secret == "INSECURE_NO_AUTH"
++        or route.get("prompt") != "{text}"
++        or route.get("skills")
++        or route.get("events")
++        or not isinstance(extra, dict)
++        or set(extra) - {"chat_id", "thread_id"}
++        or not re.fullmatch(r"[0-9]{1,24}", str(extra.get("chat_id", "")))
++        or ("thread_id" in extra and not re.fullmatch(r"[0-9]{1,24}", str(extra["thread_id"])))
++    ):
++        raise ValueError(
++            "Durable notification route requires a tier-matched static route, real HMAC, "
++            "literal {text}, no skills, and fixed numeric Discord destination"
++        )
++
++
++class ReceiptStore:
++    """Coordinate one leased attempt per route/event without storing message bodies."""
++
++    def __init__(self) -> None:
++        self.path = get_hermes_home() / "webhook_receipts.db"
++        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
++        self.path.touch(mode=0o600, exist_ok=True)
++        self.path.chmod(0o600)
++        with self.connection() as connection:
++            connection.execute("PRAGMA journal_mode=WAL")
++            version = connection.execute("PRAGMA user_version").fetchone()[0]
++            if version not in {0, 1}:
++                raise RuntimeError("Unsupported webhook receipt schema; sending disabled")
++            connection.execute(
++                "CREATE TABLE IF NOT EXISTS receipts("
++                "route TEXT NOT NULL,event_id TEXT NOT NULL,digest TEXT NOT NULL,"
++                "state TEXT NOT NULL,token TEXT NOT NULL,lease_until REAL NOT NULL,"
++                "updated_at REAL NOT NULL,PRIMARY KEY(route,event_id))"
++            )
++            connection.execute("PRAGMA user_version=1")
++
++    @contextmanager
++    def connection(self) -> Iterator[sqlite3.Connection]:
++        """Close every SQLite connection, including failed transactions."""
++        connection = sqlite3.connect(self.path, isolation_level=None, timeout=3)
++        connection.row_factory = sqlite3.Row
++        try:
++            yield connection
++        finally:
++            connection.close()
++
++    def claim(self, route: str, event_id: str, digest: str, now: float) -> tuple[str, str, int]:
++        """Persist a lease; an expired lease first exposes an uncertain outcome."""
++        with self.connection() as connection:
++            connection.execute("BEGIN IMMEDIATE")
++            connection.execute(
++                "DELETE FROM receipts WHERE updated_at<? AND lease_until<?",
++                (now - RETENTION_SECONDS, now),
++            )
++            row = connection.execute(
++                "SELECT * FROM receipts WHERE route=? AND event_id=?", (route, event_id)
++            ).fetchone()
++            if row is not None:
++                if row["digest"] != digest:
++                    result = ("conflict", "", 0)
++                elif row["state"] == "delivered":
++                    result = ("delivered", "", 0)
++                elif row["state"] == "in_flight":
++                    remaining = row["lease_until"] - now
++                    if remaining <= 0:
++                        connection.execute(
++                            "UPDATE receipts SET state='uncertain',updated_at=? "
++                            "WHERE route=? AND event_id=?", (now, route, event_id)
++                        )
++                    result = (
++                        "pending" if remaining > 0 else "uncertain", "",
++                        max(2, math.ceil(remaining)),
++                    )
++                else:
++                    result = ("claimed", str(uuid.uuid4()), 0)
++            else:
++                result = ("claimed", str(uuid.uuid4()), 0)
++            if result[0] == "claimed":
++                connection.execute(
++                    "INSERT INTO receipts VALUES(?,?,?,'in_flight',?,?,?) "
++                    "ON CONFLICT(route,event_id) DO UPDATE SET state='in_flight',"
++                    "token=excluded.token,lease_until=excluded.lease_until,updated_at=excluded.updated_at",
++                    (route, event_id, digest, result[1], now + LEASE_SECONDS, now),
++                )
++            connection.execute("COMMIT")
++            return result
++
++    def finish(self, route: str, event_id: str, token: str, state: str, now: float) -> bool:
++        """Commit an outcome only while this attempt still owns its persisted lease."""
++        with self.connection() as connection:
++            return connection.execute(
++                "UPDATE receipts SET state=?,updated_at=?,lease_until=0 "
++                "WHERE route=? AND event_id=? AND token=? AND state='in_flight'",
++                (state, now, route, event_id, token),
++            ).rowcount == 1
++
++
++def _response(
++    status: int, state: str, event_id: str | None, *, retry_after: int = 0, **extra: object
++) -> web.Response:
++    body = {"schema_version": 1, "status": state, **extra}
++    if event_id is not None:
++        body["event_id"] = event_id
++    headers = {"Retry-After": str(retry_after)} if retry_after else None
++    return web.json_response(body, status=status, headers=headers)
++
++
++def _timestamp(value: object) -> float:
++    if not isinstance(value, str):
++        raise ValueError("Timestamp must be an aware ISO string")
++    parsed = datetime.fromisoformat(value)
++    if parsed.tzinfo is None or parsed.utcoffset() is None:
++        raise ValueError("Timestamp requires a timezone")
++    return parsed.astimezone(timezone.utc).timestamp()
++
++
++def _safe_text(text: str, environment: str) -> str:
++    app_url = (
++        "https://swings-staging.abelnhome.com"
++        if environment == "staging" else "https://swings.abelnhome.com"
++    )
++    text = "".join(char for char in text if char >= " " or char == "\n")
++    text = re.sub(
++        r"(?i)\b(?:https?://|www\.|discord\.gg/)\S+",
++        lambda match: match[0] if match[0] == app_url else "[link removed]",
++        text,
++    )
++    return text.replace("@", "@\u200b")
++
++
++async def handle_notification(
++    adapter: "WebhookAdapter", request: web.Request, route_name: str, route: dict
++) -> web.Response:
++    """Authenticate, persist and directly deliver an opted-in literal notification."""
++    event_id = valid_event_id(request.headers.get("X-Request-ID"))
++    secret = route.get("secret", adapter._global_secret)
++    try:
++        validate_route(route_name, route, secret, static=route_name in adapter._static_routes)
++    except ValueError:
++        logger.error("[webhook] Invalid durable route configuration")
++        return _response(503, "configuration_error", event_id)
++    if (request.content_length or 0) > 8192:
++        return _response(413, "payload_too_large", event_id)
++    raw = bytearray()
++    try:
++        async with asyncio.timeout(10):
++            async for chunk in request.content.iter_chunked(8193):
++                raw.extend(chunk)
++                if len(raw) > 8192:
++                    return _response(413, "payload_too_large", event_id)
++    except (TimeoutError, ConnectionError):
++        return _response(400, "invalid_body", event_id)
++    signature = request.headers.get("X-Webhook-Signature", "")
++    expected = hmac.new(secret.encode(), bytes(raw), hashlib.sha256).hexdigest()
++    if not re.fullmatch(r"[0-9a-f]{64}", signature) or not hmac.compare_digest(signature, expected):
++        return _response(401, "unauthorized", event_id)
++    now = time.time()
++    window = adapter._rate_counts.setdefault(route_name, [])
++    window[:] = [instant for instant in window if now - instant < 60]
++    if len(window) >= adapter._rate_limit:
++        delay = max(1, math.ceil(60 - (now - window[0]))) if window else 60
++        return _response(429, "rate_limited", event_id, retry_after=delay)
++    window.append(now)
++    try:
++        payload = json.loads(raw)
++        if not isinstance(payload, dict) or set(payload) != _FIELDS:
++            raise ValueError("Invalid fields")
++        if (
++            request.content_type != "application/json"
++            or type(payload["schema_version"]) is not int
++            or payload["schema_version"] != 1
++            or event_id is None
++            or payload["event_id"] != event_id
++            or payload["environment"] != route["environment"]
++            or not event_id.startswith(route["environment"] + ":")
++            or not isinstance(payload["text"], str)
++            or not payload["text"].strip()
++        ):
++            raise ValueError("Invalid schema or identity")
++        occurred = _timestamp(payload["occurred_at"])
++        expires = _timestamp(payload["expires_at"])
++        if occurred > now + 5 or expires <= occurred:
++            raise ValueError("Invalid event interval")
++        text = _safe_text(payload["text"], route["environment"])
++        if max(len(payload["text"].encode("utf-16-le")), len(text.encode("utf-16-le"))) > 3600:
++            return _response(413, "text_too_large", event_id)
++    except (ValueError, TypeError, UnicodeError, OverflowError):
++        return _response(400, "invalid_event", event_id)
++    if expires <= now:
++        return _response(410, "expired", event_id)
++    assert event_id is not None
++    try:
++        if adapter._receipt_store is None:
++            adapter._receipt_store = ReceiptStore()
++        receipts = adapter._receipt_store
++        state, token, delay = receipts.claim(
++            route_name, event_id, hashlib.sha256(raw).hexdigest(), now
++        )
++        if state == "conflict":
++            return _response(409, "conflict", event_id)
++        if state == "delivered":
++            return _response(200, "delivered", event_id, duplicate=True)
++        if state in {"pending", "uncertain"}:
++            return _response(
++                202, "pending", event_id, retry_after=delay, uncertain=state == "uncertain"
++            )
++        try:
++            async with asyncio.timeout(SEND_TIMEOUT):
++                result = await adapter._direct_deliver(
++                    text, {"deliver": "discord", "deliver_extra": dict(route["deliver_extra"])}
++                )
++        except asyncio.CancelledError:
++            receipts.finish(route_name, event_id, token, "uncertain", time.time())
++            raise
++        except Exception as error:
++            # The target may have accepted the message before its response was lost.
++            logger.warning("[webhook] Durable send uncertain (%s)", type(error).__name__)
++            receipts.finish(route_name, event_id, token, "uncertain", time.time())
++            return _response(202, "pending", event_id, retry_after=2, uncertain=True)
++        outcome = "delivered" if result.success else "retryable_failure"
++        if not receipts.finish(route_name, event_id, token, outcome, time.time()):
++            logger.error("[webhook] Durable outcome lost its receipt lease")
++            return _response(202, "pending", event_id, retry_after=2, uncertain=True)
++        if not result.success:
++            logger.warning("[webhook] Durable target reported a failed send")
++            return _response(502, "retryable_failure", event_id, retry_after=2)
++        return _response(200, "delivered", event_id, duplicate=False)
++    except sqlite3.Error:
++        logger.error("[webhook] Durable receipt storage failed; outcome uncertain")
++        return _response(503, "pending", event_id, retry_after=5, uncertain=True)
+diff --git a/tests/gateway/test_webhook_deliver_only.py b/tests/gateway/test_webhook_deliver_only.py
+index 3e40d95c6..ab1681545 100644
+--- a/tests/gateway/test_webhook_deliver_only.py
++++ b/tests/gateway/test_webhook_deliver_only.py
+@@ -17,6 +17,11 @@ import asyncio
+ import hashlib
+ import hmac
+ import json
++import sqlite3
++import time
++import uuid
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
+ from unittest.mock import AsyncMock, MagicMock, patch
+ 
+ import pytest
+@@ -59,6 +64,351 @@ def _wire_mock_target(adapter: WebhookAdapter, platform_name: str = "telegram"):
+     return mock_target
+ 
+ 
++@pytest.fixture
++def durable(tmp_path, monkeypatch):
++    """Provide only synthetic route material and a private disposable receipt store."""
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
++    secret = "synthetic-hmac-secret-not-a-credential-" * 2
++    now = datetime.now(timezone.utc)
++    payload = {
++        "schema_version": 1,
++        "event_id": f"production:{uuid.uuid4()}",
++        "environment": "production",
++        "occurred_at": now.isoformat(),
++        "expires_at": (now + timedelta(minutes=30)).isoformat(),
++        "text": "Synthetic integration check; no position data.",
++    }
++    routes = {
++        "swings-alerts": {
++            "durable_receipts": True,
++            "environment": "production",
++            "secret": secret,
++            "deliver": "discord",
++            "deliver_only": True,
++            "deliver_extra": {"chat_id": "12345"},
++            "prompt": "{text}",
++        }
++    }
++    adapter = _make_adapter(routes)
++    target = _wire_mock_target(adapter, "discord")
++    body = json.dumps(payload).encode()
++    headers = {
++        "Content-Type": "application/json",
++        "X-Request-ID": payload["event_id"],
++        "X-GitHub-Delivery": "ignored-github-id",
++        "X-Webhook-Signature": hmac.new(secret.encode(), body, hashlib.sha256).hexdigest(),
++    }
++    return SimpleNamespace(
++        adapter=adapter, target=target, payload=payload, body=body, headers=headers,
++        secret=secret, routes=routes, url="/webhooks/swings-alerts",
++    )
++
++
++@pytest.mark.asyncio
++async def test_durable_failed_send_retries_and_delivered_survives_restart(durable):
++    durable.target.send.side_effect = [
++        SendResult(success=False, error="synthetic transient rejection"),
++        SendResult(success=True),
++        SendResult(success=True),
++    ]
++    async with TestClient(TestServer(_create_app(durable.adapter))) as client:
++        failed = await client.post(durable.url, data=durable.body, headers=durable.headers)
++        assert failed.status == 502
++        assert (await failed.json())["status"] == "retryable_failure"
++        assert failed.headers["Retry-After"] == "2"
++        delivered = await client.post(durable.url, data=durable.body, headers=durable.headers)
++        assert await delivered.json() == {
++            "schema_version": 1, "status": "delivered",
++            "event_id": durable.payload["event_id"], "duplicate": False,
++        }
++        # A colliding GitHub header must not replace the real second event identity.
++        payload = {**durable.payload, "event_id": f"production:{uuid.uuid4()}"}
++        body = json.dumps(payload).encode()
++        headers = {
++            **durable.headers, "X-Request-ID": payload["event_id"],
++            "X-Webhook-Signature": hmac.new(durable.secret.encode(), body, hashlib.sha256).hexdigest(),
++        }
++        assert (await client.post(durable.url, data=body, headers=headers)).status == 200
++    assert durable.target.send.await_count == 3
++    restarted = _make_adapter(durable.routes)
++    second_target = _wire_mock_target(restarted, "discord")
++    async with TestClient(TestServer(_create_app(restarted))) as client:
++        response = await client.post(durable.url, data=durable.body, headers=durable.headers)
++        assert response.status == 200
++        assert (await response.json())["duplicate"] is True
++    second_target.send.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_durable_concurrent_pending_and_conflicting_body(durable):
++    started, release = asyncio.Event(), asyncio.Event()
++
++    async def blocked_send(*args, **kwargs):
++        started.set()
++        await release.wait()
++        return SendResult(success=True)
++
++    durable.target.send.side_effect = blocked_send
++    async with TestClient(TestServer(_create_app(durable.adapter))) as client:
++        first = asyncio.create_task(client.post(durable.url, data=durable.body, headers=durable.headers))
++        try:
++            await asyncio.wait_for(started.wait(), 2)
++            pending = await client.post(durable.url, data=durable.body, headers=durable.headers)
++            assert pending.status == 202
++            assert (await pending.json())["status"] == "pending"
++            body = json.dumps({**durable.payload, "text": "Different immutable body"}).encode()
++            headers = {
++                **durable.headers,
++                "X-Webhook-Signature": hmac.new(durable.secret.encode(), body, hashlib.sha256).hexdigest(),
++            }
++            conflict = await client.post(durable.url, data=body, headers=headers)
++            assert conflict.status == 409
++            assert (await conflict.json())["event_id"] == durable.payload["event_id"]
++        finally:
++            release.set()
++            response = await first
++        assert response.status == 200
++    durable.target.send.assert_awaited_once()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("case", "expected"), [
++    ("signature", 401), ("gitlab-token", 401), ("missing-id", 400),
++    ("mismatched-id", 400), ("malformed", 400), ("oversize", 413),
++    ("text", 413), ("expanded-text", 413), ("expired", 410),
++    ("environment", 400), ("destination", 400), ("boolean-version", 400),
++    ("naive-time", 400), ("future", 400), ("rate", 429),
++])
++async def test_durable_auth_schema_limits_and_expiry(durable, case, expected):
++    payload = dict(durable.payload)
++    body, headers = durable.body, dict(durable.headers)
++    if case == "text":
++        payload["text"] = "\U0001f600" * 901
++    elif case == "expanded-text":
++        payload["text"] = "@" * 1800
++    elif case == "expired":
++        payload["occurred_at"] = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
++        payload["expires_at"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
++    elif case == "environment":
++        payload["environment"] = "staging"
++    elif case == "destination":
++        payload["deliver_extra"] = {"chat_id": "99999"}
++    elif case == "boolean-version":
++        payload["schema_version"] = True
++    elif case == "naive-time":
++        payload["occurred_at"] = "2026-11-30T12:00:00"
++    elif case == "future":
++        payload["occurred_at"] = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
++    elif case == "rate":
++        durable.adapter._rate_limit = 0
++    body = json.dumps(payload, ensure_ascii=False).encode()
++    if case == "malformed":
++        body = b"{invalid"
++    elif case == "oversize":
++        body = b" " * 8193
++    headers["X-Webhook-Signature"] = hmac.new(durable.secret.encode(), body, hashlib.sha256).hexdigest()
++    if case == "signature":
++        headers["X-Webhook-Signature"] = "0" * 64
++    elif case == "gitlab-token":
++        headers.pop("X-Webhook-Signature")
++        headers["X-Gitlab-Token"] = durable.secret
++    elif case == "missing-id":
++        headers.pop("X-Request-ID")
++    elif case == "mismatched-id":
++        headers["X-Request-ID"] = f"production:{uuid.uuid4()}"
++    async with TestClient(TestServer(_create_app(durable.adapter))) as client:
++        response = await client.post(durable.url, data=body, headers=headers)
++        assert response.status == expected
++        result = await response.json()
++        assert result["schema_version"] == 1
++        if case != "missing-id":
++            assert result["event_id"] == headers["X-Request-ID"]
++    durable.target.send.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("failure", ["timeout", "exception", "crash", "commit"])
++async def test_durable_uncertain_acceptance_and_lease_recovery(durable, monkeypatch, failure):
++    from gateway.platforms import webhook_receipts
++
++    receipts = webhook_receipts.ReceiptStore()
++    original_finish = receipts.finish
++    durable.adapter._receipt_store = receipts
++    event_id = durable.payload["event_id"]
++    if failure == "crash":
++        receipts.claim("swings-alerts", event_id, hashlib.sha256(durable.body).hexdigest(), time.time() - 46)
++        await durable.target.send("12345", "Synthetic accepted before crash", metadata=None)
++    elif failure == "timeout":
++        monkeypatch.setattr(webhook_receipts, "SEND_TIMEOUT", 0.01)
++
++        async def slow_send(*args, **kwargs):
++            await asyncio.sleep(60)
++            return SendResult(success=True)
++
++        durable.target.send.side_effect = slow_send
++    elif failure == "exception":
++        durable.target.send.side_effect = RuntimeError("synthetic transport outcome unknown")
++    else:
++        monkeypatch.setattr(receipts, "finish", MagicMock(side_effect=sqlite3.OperationalError("synthetic commit failure")))
++    async with TestClient(TestServer(_create_app(durable.adapter))) as client:
++        response = await client.post(durable.url, data=durable.body, headers=durable.headers)
++        assert response.status == (503 if failure == "commit" else 202)
++        result = await response.json()
++        assert result["status"] == "pending" and result["uncertain"] is True
++        if failure == "commit":
++            monkeypatch.setattr(receipts, "finish", original_finish)
++            pending = await client.post(durable.url, data=durable.body, headers=durable.headers)
++            assert pending.status == 202
++            with receipts.connection() as connection:
++                connection.execute("UPDATE receipts SET lease_until=0")
++            uncertain = await client.post(durable.url, data=durable.body, headers=durable.headers)
++            assert (await uncertain.json())["uncertain"] is True
++        durable.target.send.side_effect = None
++        durable.target.send.return_value = SendResult(success=True)
++        retry = await client.post(durable.url, data=durable.body, headers=durable.headers)
++        assert retry.status == 200
++        assert (await retry.json())["duplicate"] is False
++    # Acceptance followed by lost commit can cause a second visible message.
++    assert durable.target.send.await_count == 2
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("case", ["no-hmac", "target-template", "agent", "skills", "tier", "dynamic"])
++async def test_durable_unsafe_configuration_rejected(durable, case):
++    route = durable.routes["swings-alerts"]
++    if case == "no-hmac":
++        route["secret"] = _INSECURE_NO_AUTH
++    elif case == "target-template":
++        route["deliver_extra"]["chat_id"] = "{payload.channel}"
++    elif case == "agent":
++        route["deliver_only"] = False
++    elif case == "skills":
++        route["skills"] = ["anything"]
++    elif case == "tier":
++        route["environment"] = "staging"
++    else:
++        durable.adapter._static_routes = {}
++    with pytest.raises(ValueError, match="Durable notification"):
++        await durable.adapter.connect()
++    durable.target.send.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_durable_literal_fixed_target_and_legacy_opt_in_isolation(durable):
++    durable.adapter.handle_message = AsyncMock()
++    payload = {
++        **durable.payload,
++        "text": "Literal {payload.text} @everyone <@123> <@&456> https://evil.test/path",
++    }
++    body = json.dumps(payload).encode()
++    headers = {
++        **durable.headers,
++        "X-Webhook-Signature": hmac.new(durable.secret.encode(), body, hashlib.sha256).hexdigest(),
++    }
++    durable.adapter._static_routes["legacy"] = {
++        "secret": _INSECURE_NO_AUTH, "deliver_only": True, "deliver": "discord",
++        "deliver_extra": {"chat_id": "67890"}, "prompt": "{text}",
++    }
++    durable.adapter._routes = dict(durable.adapter._static_routes)
++    async with TestClient(TestServer(_create_app(durable.adapter))) as client:
++        response = await client.post(durable.url, data=body, headers=headers)
++        assert response.status == 200
++        first = durable.target.send.await_args
++        assert first.args[0] == "12345"
++        assert "{payload.text}" in first.args[1]
++        assert "@everyone" not in first.args[1] and "<@123>" not in first.args[1]
++        assert "<@&456>" not in first.args[1] and "evil.test" not in first.args[1]
++        legacy = await client.post(
++            "/webhooks/legacy", json={"text": "legacy unchanged"},
++            headers={"X-GitHub-Delivery": durable.payload["event_id"]},
++        )
++        assert legacy.status == 200
++        assert "schema_version" not in await legacy.json()
++        assert durable.target.send.await_args.args == ("67890", "legacy unchanged")
++    durable.adapter.handle_message.assert_not_awaited()
++
++
++def test_durable_receipts_retained_seven_days_and_stale_owner_cannot_commit(durable):
++    from gateway.platforms.webhook_receipts import ReceiptStore, RETENTION_SECONDS
++
++    receipts = ReceiptStore()
++    now, event_id = time.time(), durable.payload["event_id"]
++    state, token, _ = receipts.claim("swings-alerts", event_id, "digest", now)
++    assert state == "claimed"
++    assert not receipts.finish("swings-alerts", event_id, "stale-owner", "delivered", now)
++    assert receipts.finish("swings-alerts", event_id, token, "delivered", now)
++    reopened = ReceiptStore()
++    assert reopened.claim("swings-alerts", event_id, "digest", now + RETENTION_SECONDS - 1)[0] == "delivered"
++    assert reopened.claim("swings-alerts", event_id, "digest", now + RETENTION_SECONDS + 1)[0] == "claimed"
++
++
++@pytest.mark.asyncio
++async def test_real_swings_sender_contract(durable, tmp_path, pytestconfig):
++    """Explicit loopback-only integration; ordinary Hermes CI needs no sibling package."""
++    if "real_swings_sender_contract" not in (pytestconfig.option.keyword or ""):
++        pytest.skip("Explicitly select real_swings_sender_contract in a disposable joint environment")
++    notifications = pytest.importorskip("swings.notifications")
++    import httpx
++    from argon2 import PasswordHasher
++    from swings.calendar import Exchange
++    from swings.config import Config
++    from swings.state import Store
++
++    clock = [datetime.now(timezone.utc)]
++    server_ref = []
++
++    class LoopbackTransport(httpx.AsyncBaseTransport):
++        def __init__(self):
++            self.backend = httpx.AsyncHTTPTransport()
++
++        async def handle_async_request(self, request):
++            request.url = request.url.copy_with(
++                scheme="http", host="127.0.0.1", port=server_ref[0].port,
++            )
++            return await self.backend.handle_async_request(request)
++
++        async def aclose(self):
++            await self.backend.aclose()
++
++    config = Config(
++        password_hash=PasswordHasher().hash("synthetic-private-test-password"),
++        session_secret="synthetic-session-secret-not-for-use",
++        environment="production", data_dir=tmp_path / "swings",
++        hermes_url="https://receiver.invalid/webhooks/swings-alerts",
++        hermes_secret=durable.secret,
++    )
++    store = Store(config.data_dir / "swings.db")
++    sender = notifications.Sender(
++        config, store, Exchange(), clock=lambda: clock[0], jitter=lambda: 0,
++        transport=LoopbackTransport(),
++    )
++    durable.target.send.side_effect = [
++        SendResult(success=False, error="synthetic explicit rejection"),
++        SendResult(success=True),
++    ]
++    try:
++        async with TestServer(_create_app(durable.adapter)) as server:
++            server_ref.append(server)
++            event_id, status = await sender.probe()
++            assert status == "retryable"
++            original = bytes(store.rows("SELECT body FROM outbox")[0]["body"])
++            clock[0] += timedelta(seconds=3)
++            retried_id, status = await sender.probe(event_id)
++            assert retried_id == event_id and status == "delivered"
++            assert bytes(store.rows("SELECT body FROM outbox")[0]["body"]) == original
++            assert durable.target.send.await_count == 2
++        restarted = _make_adapter(durable.routes)
++        restarted_target = _wire_mock_target(restarted, "discord")
++        async with TestServer(_create_app(restarted)) as server:
++            server_ref[0] = server
++            receipt = await sender._request(event_id, original)
++            assert receipt.status == "delivered"
++        restarted_target.send.assert_not_awaited()
++    finally:
++        await sender.close()
++        store.close()
++
++
+ # ===================================================================
+ # Core behaviour: agent bypass
+ # ===================================================================

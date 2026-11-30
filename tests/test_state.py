@@ -1,20 +1,23 @@
 """Configuration and real SQLite persistence boundaries."""
 
 import sqlite3
+import subprocess
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from argon2 import PasswordHasher
 from fastapi.testclient import TestClient
 
+from swings.cli import main
 from swings.config import Config
 from swings.models import Position
 from swings.state import Store
 from swings.web import create_app
 
 
-def test_safe_configuration_and_liveness(config: Config) -> None:
+def test_safe_configuration_and_liveness(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     assert not config.polling_enabled and not config.notifications_enabled
     assert not config.tradier_key
     assert config.session_secret not in repr(config)
@@ -33,6 +36,20 @@ def test_safe_configuration_and_liveness(config: Config) -> None:
     with TestClient(create_app(config)) as client:
         response = client.get("/healthz")
         assert response.status_code == 200 and response.json() == {"status": "ok"}
+    password_file = config.data_dir / "password.env"
+    monkeypatch.setattr("sys.argv", ["swings", "password", "--output", str(password_file)])
+    monkeypatch.setattr("getpass.getpass", lambda _: "synthetic-test-password")
+    main()
+    result = subprocess.run(
+        ["sh", "-c", '. "$1"; printf "%s" "$SWINGS_PASSWORD_HASH"', "test", str(password_file)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert PasswordHasher().verify(result.stdout, "synthetic-test-password")
+    assert password_file.stat().st_mode & 0o777 == 0o600
+    with pytest.raises(FileExistsError):
+        main()
 
 
 def test_migration_restart_and_guard(tmp_path: Path) -> None:
@@ -78,13 +95,27 @@ def test_position_edits_and_outbox_are_atomic(tmp_path: Path) -> None:
 def test_consistent_snapshot_restore(tmp_path: Path) -> None:
     store = Store(tmp_path / "state.db")
     store.put_document("settings", "dated", {"rate": 0.042})
+    store.put_document("notifications", "acceptance", {"confirmed_visible": True})
+    with store.transaction() as connection:
+        connection.execute(
+            "INSERT INTO outbox(event_id,body,created_at,expires_at,next_attempt,status,attempts) "
+            "VALUES('synthetic',?,'2026-11-30','2026-12-01','2026-11-30','uncertain',2)",
+            (b'{"text":"synthetic immutable snapshot event"}',),
+        )
     snapshot = tmp_path / "backup.db"
     store.backup(snapshot)
+    live_snapshot = tmp_path / "live-backup.db"
+    Store.snapshot(store.path, live_snapshot)
     restored_path = tmp_path / "restored.db"
     Store.restore(snapshot, restored_path)
     restored = Store(restored_path)
     assert restored.document("settings", "dated") == '{"rate":0.042}'
     assert restored.rows("PRAGMA integrity_check")[0][0] == "ok"
+    assert restored.document("notifications", "acceptance") == '{"confirmed_visible":true}'
+    event = restored.rows("SELECT * FROM outbox")[0]
+    assert event["status"] == "uncertain" and event["attempts"] == 2
+    assert bytes(event["body"]) == b'{"text":"synthetic immutable snapshot event"}'
+    assert snapshot.read_bytes() == live_snapshot.read_bytes()
     with pytest.raises(FileExistsError):
         Store.restore(snapshot, restored_path)
     restored.close()
