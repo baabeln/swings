@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Private operational diagnostics</h1>
+<p>Provider {{ "configured" if provider_configured else "not configured" }}; production capability {{ "verified" if capability else "unverified" }}. Polling {{ "enabled" if polling else "paused" }}; notifications {{ "enabled" if notifications else "disabled" }}; loop {{ "healthy" if loop_healthy else "degraded" }}.</p>
+<p>Liveness and promotion use /healthz; /readyz separately reports expected-work health without position details.</p>
+<form method="post" action="/diagnostics/capability" class="card">
+  <h2>Explicit market-only capability diagnostic</h2><p>Runs only during a supported open session. Reads a bounded quote/expiration/chain sample, never accounts or orders. No key is displayed.</p>
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Liquid supported underlying<input name="symbol" value="SPY" required maxlength="6"></label>
+  <label><input type="checkbox" name="confirm_rights" value="true" required> I am the operator and confirm applicable personal-display/derived-notification rights.</label>
+  <button>Run bounded diagnostic</button>
+</form>
+<h2>Latest jobs</h2>
+{% for job in jobs %}<p>{{ job.job }} / {{ job.session }}: {{ job.status }} at {{ job.updated_at }}; {{ job.reason or "" }}</p>{% else %}<p>No expected jobs have run. Deliberately paused/empty/closed is not an outage.</p>{% endfor %}
+<h2>Delivery backlog and receipts</h2>
+<p>Sender {{ sender_status.status }}; {{ sender_status.reason or "" }}. Only a matching durable delivered receipt clears an event. Uncertain sends may duplicate on recovery.</p>
+<p>Active backlog: {{ pending_count }}; oldest age {{ oldest_age }} seconds.</p>
+<p>Event text, entered cost, quantity and credentials are omitted from this operational view.</p>
+{% for event in events %}<p>{{ event.event_id }}: {{ event.status }}, attempts {{ event.attempts }}, created {{ event.created_at }}, expires {{ event.expires_at }}; {{ event.reason or "" }}</p>{% else %}<p>No pending or delivered events.</p>{% endfor %}
+<h2>Last usable monitoring observations</h2>
+{% for record in monitor_states %}<p>{{ record.key }}: {{ record.body }}</p>{% else %}<p>No monitored observations yet.</p>{% endfor %}
+{% endblock %}

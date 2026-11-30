@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Explained washout scanner</h1>
+<p>Custom six-calendar-month IV rank is not percentile or 52-week rank. Historical coverage begins at the first successful enabled daily capture; no history is fabricated.</p>
+{% for scan in scans %}
+<article class="card"><h2>{{ scan.symbol }}</h2>
+{% if scan.result %}{% set r = scan.result %}
+<p>{{ "Eligible research matches" if r.eligible else "Not eligible" }} · {{ r.at }}. {{ r.reason or "" }}</p>
+{% for filter in r.filters or [] %}<p><strong>{{ filter.name }}: {{ filter.status }}</strong> — {{ filter.reason }}</p>{% endfor %}
+{% if r.context %}<p>IV coverage starts {{ r.context.coverage_start or "not yet" }}; {{ r.context.count }}/{{ r.context.expected }} prior sessions, {{ r.context.missing }} missing; earliest ready {{ r.context.ready_estimate or "after first capture + six months" }}. {{ r.context.reason or "" }}</p>{% endif %}
+{% if r.history %}<p>{{ r.history }}</p>{% endif %}
+{% if r.shelves %}<p>Approximate shelf: {{ r.shelves.levels or r.shelves.reason }}. {{ r.shelves.method }}</p>{% endif %}
+{% for c in r.candidates or [] %}<p>{{ c.contract }}: {{ "eligible" if r.eligible else "provisional only; filters do not pass" }}. Bid/ask {{ c.bid }}/{{ c.ask }}, midpoint entry {{ c.entry_midpoint }}, indicative entry {{ c.indicative_entry }}, suggested +15%/{{ c.target_15 }}, +25%/{{ c.target_25 }}. Local delta {{ c.delta }}, IV {{ c.iv }}, as of {{ c.as_of }}. {{ c.increment_reason }}.</p>{% else %}<p>No qualifying candidate. No order is suggested.</p>{% endfor %}
+{% for rejection in r.rejections or [] %}<p>{{ rejection.contract }}: {{ rejection.reason }}</p>{% endfor %}
+{% else %}<p>Unavailable: no completed scan. IV coverage warming up; earnings metadata and live capability must be verified.</p>{% endif %}
+</article>
+{% endfor %}
+{% endblock %}

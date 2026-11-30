@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Swings{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header>
+  <strong>Swings</strong> <span class="badge">{{ environment }}</span>
+  {% if user %}
+  <nav aria-label="Main"><a href="/">Positions</a><a href="/scanner">Scanner</a><a href="/settings">Settings</a><a href="/diagnostics">Diagnostics</a></nav>
+  <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Log out</button></form>
+  {% endif %}
+</header>
+<main id="main">
+{% block content %}{% endblock %}
+</main>
+<footer>Research estimates only. European BSM approximates American options. No orders are placed; alerts do not guarantee fills or cap loss. Display timezone: America/Chicago; source records retain UTC.</footer>
+</body>
+</html>

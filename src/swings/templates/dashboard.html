@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Manual long-option positions</h1>
+<div class="notice" role="status">Tradier: {{ provider }}. Polling: {{ "enabled" if polling else "paused" }}. Notifications: {{ "enabled" if notifications else "disabled" }}.</div>
+<p><a class="button" href="/positions/new">Add position</a></p>
+<form method="post" action="/refresh"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Request bounded market refresh</button></form>
+<p>Watchlist: {{ watchlist | join(", ") }}. Entry cost never changes when quotes refresh.</p>
+{% for item in positions %}
+{% set p = item.position %}{% set a = item.analysis %}
+<article class="card">
+  <h2>{{ p.symbol }} {{ p.expiry }} {{ p.strike }} {{ p.side }}</h2>
+  <p>{{ p.contract }} · {{ p.quantity }} long contract(s) × {{ p.multiplier }} shares · entered cost ${{ "%.4f"|format(p.entry_cost) }}/share · rule version {{ item.version }}</p>
+  <p>Cost-based suggested targets: ${{ "%.4f"|format(p.entry_cost * (1+p.rules.profit_first)) }} / ${{ "%.4f"|format(p.entry_cost * (1+p.rules.profit_second)) }} per share. Premium floor: ${{ "%.4f"|format(p.entry_cost * (1-p.rules.loss_fraction)) }}. Separate underlying stop: {{ p.rules.technical_stop or "not set" }}. Management reminder: {{ p.rules.dte_days }} calendar DTE.</p>
+  {% if a %}
+  <p role="status">{{ a.state }}: {{ a.reason or "dated model estimates" }} · checked {{ a.display_at or a.as_of }}</p>
+  {% if a.bid is defined %}<p>Observed bid ${{ a.bid }} / ask ${{ a.ask }} / midpoint ${{ a.midpoint }} per share. Indicative bid-side return {{ a.return_pct }}%; contract value ${{ a.contract_value }}; position value ${{ a.position_value }}. Not an executable quote.</p>{% endif %}
+  {% if a.iv is defined %}
+  <p>{{ a.model }}. Local IV {{ "%.2f"|format(a.iv * 100) }}%. r={{ a.rate }}, q={{ a.dividend_yield }}; {{ a.assumption_source }} checked {{ a.assumption_at }}. Expiry cutoff {{ a.expiry_at }}. Provider Greeks: {{ a.provider_greeks }}.</p>
+  <p>Delta {{ a.greeks.delta }} · Gamma {{ a.greeks.gamma }} · Theta ${{ a.greeks.theta_per_day }}/calendar day · Vega ${{ a.greeks.vega_per_point }}/volatility point (per share).</p>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Dated model scenarios"><table>
+    <caption>Projected values, not forecasts or sell fills</caption>
+    <thead><tr><th scope="col">Scenario</th><th scope="col">Horizon / date</th><th scope="col">Projected IV</th><th scope="col">Premium/share</th><th scope="col">Cost-based return</th></tr></thead>
+    <tbody>{% for s in a.scenarios %}<tr><th scope="row">{{ s.label }}</th><td>{{ s.horizon }} / {{ s.at }}</td><td>{{ "%.2f"|format(s.projected_iv*100) }}%{% if s.floor_binding %}; floor {{ s.floor }} binding{% endif %}</td><td>${{ "%.4f"|format(s.premium) }}</td><td>{{ "%.2f"|format((s.premium/p.entry_cost-1)*100) }}%</td></tr>{% endfor %}</tbody>
+  </table></div>
+  {% endif %}
+  {% else %}<p role="status">Market analysis unavailable: no captured observation. Your entered position is saved.</p>{% endif %}
+  <a href="/positions/{{ item.id }}/edit">Edit position and rules</a>
+  <form method="post" action="/positions/{{ item.id }}/close"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Close position</button></form>
+</article>
+{% else %}<p>No active positions. Enter a standard long call or put manually; holdings are never imported.</p>{% endfor %}
+{% endblock %}

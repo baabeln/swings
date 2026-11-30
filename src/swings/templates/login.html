@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Sign in - Swings{% endblock %}
+{% block content %}
+<h1>Private options research</h1>
+<p>Sign in over your private HTTPS route. No portfolio data is available anonymously.</p>
+<form method="post" action="/login" class="card">
+  <input type="hidden" name="csrf" value="{{ token }}">
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="1024">
+  <button>Sign in</button>
+</form>
+{% endblock %}

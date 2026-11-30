@@ -1,0 +1,25 @@
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5; }
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 76rem; padding: 1rem; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; border-bottom: 2px solid #888; padding-bottom: 1rem; }
+nav { display: flex; flex-wrap: wrap; gap: 1rem; }
+a { color: light-dark(#174da6, #a9ccff); }
+main { min-height: 70vh; }
+footer { border-top: 1px solid #888; padding-top: 1rem; margin-top: 2rem; }
+input, select, button, .button { font: inherit; padding: .6rem; border: 1px solid #888; border-radius: .3rem; max-width: 100%; }
+input:not([type=checkbox]), select { display: block; width: 100%; margin-top: .2rem; }
+label { display: block; margin: .7rem 0; }
+button, .button { cursor: pointer; min-height: 2.75rem; }
+form { margin: .8rem 0; }
+.card { border: 1px solid #888; border-radius: .4rem; padding: 1rem; margin: 1rem 0; overflow-wrap: anywhere; }
+.notice { border-left: .3rem solid #888; padding: .6rem; }
+.badge { border: 1px solid #888; padding: .1rem .5rem; border-radius: .4rem; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: .7rem; }
+.grid h2, .grid p, .grid fieldset, .grid button { grid-column: 1 / -1; }
+.table-wrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; }
+th, td { padding: .6rem; text-align: left; border: 1px solid #888; }
+:focus-visible { outline: 3px solid light-dark(#174da6, #a9ccff); outline-offset: 3px; }
+.skip { position: absolute; top: -5rem; }
+.skip:focus { top: .5rem; padding: .5rem; background: Canvas; }
+@media (max-width: 35rem) { body { padding: .6rem; } header { gap: .6rem; } .card { padding: .7rem; } }
