@@ -101,6 +101,24 @@ unsupported sessions/expiries and unverified increments fail closed.
 Trading hours include dated reviewed symbol-specific rules; expired review windows
 or exchange-calendar horizons require an explicit source-backed refresh.
 
+### Retention and capacity
+
+Raw response captures are retained for seven days; selected daily IV constituents
+are retained for at least seven calendar months. This is not a full-chain archive.
+The synthetic market-to-archive integration fixture measured six responses totaling
+5,790 bytes (largest 4,441), with a 1,848-byte two-tenor daily constituent record.
+At that fixture size, six symbols over 150 sessions require 1,663,200 bytes
+(1.59 MiB) for constituent JSON alone. The fixture database was 86,016 bytes.
+
+These are reproducible fixture measurements, not live-chain capacity forecasts.
+Actual full-chain responses can be up to 2 MiB each. Budget raw captures, SQLite
+indexes/metadata and protected snapshots separately, and measure actual usage
+before enabling sustained collection. SQLite reuses freed pages; retention cleanup
+does not necessarily shrink the database file. Monitor both free space and backup
+growth rather than treating seven-day deletion as a disk quota.
+
+### Bounded capability acceptance
+
 Only after operator data-rights confirmation, during a supported open session,
 run the bounded, market-only diagnostic with the web process stopped:
 

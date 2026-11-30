@@ -48,17 +48,29 @@ else:
 Path("/tmp/swings-smoke").write_text("synthetic")
 assert not Path("/app/tests").exists() and not Path("/app/.env").exists()
 assert not Path("/app/.git").exists() and not Path("/app/.copilot-tracking").exists()
+servers = 0
+for command_file in Path("/proc").glob("[0-9]*/cmdline"):
+    try:
+        command = command_file.read_bytes().replace(b"\0", b" ")
+    except FileNotFoundError:
+        continue
+    servers += b"/app/.venv/bin/swings serve" in command
+assert servers == 1
 """
 
 
 def _docker(*arguments: str, stdin: str | None = None) -> str:
-    result = subprocess.run(
-        ["docker", *arguments],
-        input=stdin,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        result = subprocess.run(
+            ["docker", *arguments],
+            input=stdin,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as error:
+        error.add_note(error.stderr.strip() or "Docker returned no failure detail")
+        raise
     return result.stdout.strip()
 
 
@@ -194,8 +206,6 @@ def main() -> None:
                 "    rows = database.execute('SELECT count(*) FROM positions').fetchone()[0]\n"
                 "    assert rows == 1\n",
             )
-            processes = _docker("top", name, "-eo", "args").splitlines()[1:]
-            assert sum("swings serve" in process for process in processes) == 1
             print(
                 "Offline container: uid1000, readonly root, no token/network, private login, "
                 "PORT override, persistence/restart and snapshot/restore passed."

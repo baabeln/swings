@@ -5,9 +5,13 @@
 !.python-version
 !README.md
 !src/
+src/*
 !src/swings/
+src/swings/*
 !src/swings/*.py
 !src/swings/templates/
+src/swings/templates/*
 !src/swings/templates/*.html
 !src/swings/static/
+src/swings/static/*
 !src/swings/static/*.css
