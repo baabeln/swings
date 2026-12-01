@@ -37,4 +37,13 @@ th, td { padding: .6rem; text-align: left; border: 1px solid #888; }
 .form-error { color: light-dark(#9c1c24, #ffb4ba); }
 .position-form summary { cursor: pointer; min-height: 2.75rem; padding: .4rem 0; }
 .form-actions { display: flex; align-items: center; gap: 1.5rem; }
+.position-card h2 { margin-bottom: .2rem; }
+.position-card h3 { font-size: 1rem; margin: 1rem 0 .4rem; }
+.position-card section { min-width: 0; }
+.position-card td, .position-card th { font-variant-numeric: tabular-nums; }
+.position-card .form-actions form { margin: 0; }
+.sections { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 0 2rem; }
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; margin: 0; }
+.facts dt { color: light-dark(#505761, #bbc2cc); }
+.facts dd { margin: 0; font-variant-numeric: tabular-nums; }
 @media (max-width: 35rem) { body { padding: .6rem; } header { gap: .6rem; } .card { padding: .7rem; } }

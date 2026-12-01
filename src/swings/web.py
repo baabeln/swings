@@ -37,6 +37,7 @@ from swings.calendar import (
     diagnose_capability,
 )
 from swings.config import Config
+from swings.display import FILTERS
 from swings.market import MarketError, Tradier
 from swings.models import (
     DEFAULT_WATCHLIST,
@@ -53,6 +54,7 @@ from swings.work import MarketWork
 
 ROOT = Path(__file__).parent
 templates = Jinja2Templates(directory=ROOT / "templates")
+templates.env.filters.update(FILTERS)
 User = Annotated[Identity, Depends(authenticated)]
 logger = logging.getLogger(__name__)
 

@@ -7,25 +7,77 @@
 <p>Watchlist: {{ watchlist | join(", ") }}. Entry cost never changes when quotes refresh.</p>
 {% for item in positions %}
 {% set p = item.position %}{% set a = item.analysis %}
-<article class="card">
-  <h2>{{ p.symbol }} {{ p.expiry }} {{ p.strike }} {{ p.side }}</h2>
-  <p>{{ p.contract }} · {{ p.quantity }} long contract(s) × {{ p.multiplier }} shares · entered cost ${{ "%.4f"|format(p.entry_cost) }}/share · rule version {{ item.version }}</p>
-  <p>Cost-based suggested targets: ${{ "%.4f"|format(p.entry_cost * (1+p.rules.profit_first)) }} / ${{ "%.4f"|format(p.entry_cost * (1+p.rules.profit_second)) }} per share. Premium floor: ${{ "%.4f"|format(p.entry_cost * (1-p.rules.loss_fraction)) }}. Separate underlying stop: {{ p.rules.technical_stop or "not set" }}. Management reminder: {{ p.rules.dte_days }} calendar DTE.</p>
+{% set cost_basis = p.entry_cost * p.multiplier * p.quantity %}
+<article class="card position-card">
+  <h2>{{ p.symbol }} {{ p.expiry.strftime("%b %d, %Y") }} {{ p.strike | money }} {{ p.side }}</h2>
+  <p class="field-help">{{ p.contract }} · rule version {{ item.version }}</p>
+
+  <div class="sections">
+  <section>
+    <h3>Holding</h3>
+    <dl class="facts">
+      <dt>Quantity</dt><dd>{{ p.quantity }} long × {{ p.multiplier }} shares</dd>
+      <dt>Entry cost</dt><dd>{{ p.entry_cost | money(exact=true) }}/share</dd>
+      <dt>Cost basis</dt><dd>{{ cost_basis | money }}</dd>
+    </dl>
+  </section>
+  <section>
+    <h3>Alert rules (cost-based)</h3>
+    <dl class="facts">
+      <dt>Targets</dt><dd>{{ (p.entry_cost * (1+p.rules.profit_first)) | money }} / {{ (p.entry_cost * (1+p.rules.profit_second)) | money }} per share</dd>
+      <dt>Premium floor</dt><dd>{{ (p.entry_cost * (1-p.rules.loss_fraction)) | money }}/share</dd>
+      <dt>Underlying stop</dt><dd>{{ p.rules.technical_stop | money if p.rules.technical_stop else "not set" }}</dd>
+      <dt>DTE reminder</dt><dd>{{ p.rules.dte_days }} calendar days</dd>
+    </dl>
+  </section>
+  </div>
+
   {% if a %}
-  <p role="status">{{ a.state }}: {{ a.reason or "dated model estimates" }} · checked {{ a.display_at or a.as_of }}</p>
-  {% if a.bid is defined %}<p>Observed bid ${{ a.bid }} / ask ${{ a.ask }} / midpoint ${{ a.midpoint }} per share. Indicative bid-side return {{ a.return_pct }}%; contract value ${{ a.contract_value }}; position value ${{ a.position_value }}. Not an executable quote.</p>{% endif %}
+  <p role="status" class="notice"><strong>{{ a.state | capitalize }}:</strong> {{ a.reason or "dated model estimates" }} · checked {{ (a.display_at or a.as_of) | when }}</p>
+  {% if a.bid is defined %}
+  {% set pnl = (a.bid - p.entry_cost) * p.multiplier * p.quantity if a.bid is not none else none %}
+  <section>
+    <h3>Observed quote <span class="field-help">(indicative, not an executable quote)</span></h3>
+    <dl class="facts">
+      <dt>Bid / ask</dt><dd>{{ a.bid | money }} / {{ a.ask | money }}</dd>
+      <dt>Midpoint</dt><dd>{{ a.midpoint | money(3) }}</dd>
+      <dt>Contract value</dt><dd>{{ a.contract_value | money }}</dd>
+      <dt>Position value</dt><dd>{{ a.position_value | money }}</dd>
+      <dt>Unrealized (bid-side)</dt><dd>{{ pnl | money(signed=true) }} ({{ a.return_pct | percent(signed=true) }})</dd>
+    </dl>
+  </section>
+  {% endif %}
   {% if a.iv is defined %}
-  <p>{{ a.model }}. Local IV {{ "%.2f"|format(a.iv * 100) }}%. r={{ a.rate }}, q={{ a.dividend_yield }}; {{ a.assumption_source }} checked {{ a.assumption_at }}. Expiry cutoff {{ a.expiry_at }}. Provider Greeks: {{ a.provider_greeks }}.</p>
-  <p>Delta {{ a.greeks.delta }} · Gamma {{ a.greeks.gamma }} · Theta ${{ a.greeks.theta_per_day }}/calendar day · Vega ${{ a.greeks.vega_per_point }}/volatility point (per share).</p>
-  <div class="table-wrap" tabindex="0" role="region" aria-label="Dated model scenarios"><table>
-    <caption>Projected values, not forecasts or sell fills</caption>
-    <thead><tr><th scope="col">Scenario</th><th scope="col">Horizon / date</th><th scope="col">Projected IV</th><th scope="col">Premium/share</th><th scope="col">Cost-based return</th></tr></thead>
-    <tbody>{% for s in a.scenarios %}<tr><th scope="row">{{ s.label }}</th><td>{{ s.horizon }} / {{ s.at }}</td><td>{{ "%.2f"|format(s.projected_iv*100) }}%{% if s.floor_binding %}; floor {{ s.floor }} binding{% endif %}</td><td>${{ "%.4f"|format(s.premium) }}</td><td>{{ "%.2f"|format((s.premium/p.entry_cost-1)*100) }}%</td></tr>{% endfor %}</tbody>
-  </table></div>
+  {% set pg = (a.provider_greeks or {}).get("values") or {} %}
+  <section>
+    <h3>Model</h3>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Local IV and Greeks"><table>
+      <caption>Local IV and Greeks per share, with provider comparison</caption>
+      <thead><tr><th scope="col">Measure</th><th scope="col">Local</th><th scope="col">Provider (ORATS)</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Implied volatility</th><td>{{ a.iv | percent(fraction=true) }}</td><td>{{ pg.get("mid_iv") | percent(fraction=true) }}</td></tr>
+        <tr><th scope="row">Delta</th><td>{{ a.greeks.delta | fixed(3) }}</td><td>{{ pg.get("delta") | fixed(3) }}</td></tr>
+        <tr><th scope="row">Gamma</th><td>{{ a.greeks.gamma | fixed(4) }}</td><td>{{ pg.get("gamma") | fixed(4) }}</td></tr>
+        <tr><th scope="row">Theta (per calendar day)</th><td>{{ a.greeks.theta_per_day | money }}</td><td>{{ pg.get("theta") | money }}</td></tr>
+        <tr><th scope="row">Vega (per volatility point)</th><td>{{ a.greeks.vega_per_point | money }}</td><td>{{ pg.get("vega") | money }}</td></tr>
+      </tbody>
+    </table></div>
+    <p class="field-help">{{ a.model }}. r = {{ a.rate | percent(fraction=true) }}, q = {{ a.dividend_yield | percent(fraction=true) }} ({{ a.assumption_source }}, checked {{ a.assumption_at | when }}). Expiry cutoff {{ a.expiry_at | when }}. Provider Greeks updated {{ pg.get("updated_at") or "unavailable" }}.</p>
+  </section>
+  <section>
+    <h3>Scenarios</h3>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Dated model scenarios"><table>
+      <caption>Projected values, not forecasts or sell fills</caption>
+      <thead><tr><th scope="col">Scenario</th><th scope="col">Horizon</th><th scope="col">Projected IV</th><th scope="col">Premium/share</th><th scope="col">Cost-based return</th></tr></thead>
+      <tbody>{% for s in a.scenarios %}<tr><th scope="row">{{ s.label }}</th><td>{{ s.horizon }} ({{ s.at | when(date_only=true) }})</td><td>{{ s.projected_iv | percent(fraction=true) }}{% if s.floor_binding %}; floor {{ s.floor | percent(fraction=true) }} binding{% endif %}</td><td>{{ s.premium | money }}</td><td>{{ (s.premium/p.entry_cost-1) | percent(fraction=true, signed=true) }}</td></tr>{% endfor %}</tbody>
+    </table></div>
+  </section>
   {% endif %}
   {% else %}<p role="status">Market analysis unavailable: no captured observation. Your entered position is saved.</p>{% endif %}
-  <a href="/positions/{{ item.id }}/edit">Edit position and rules</a>
-  <form method="post" action="/positions/{{ item.id }}/close"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Close position</button></form>
+  <div class="form-actions">
+    <a href="/positions/{{ item.id }}/edit">Edit position and rules</a>
+    <form method="post" action="/positions/{{ item.id }}/close"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Close position</button></form>
+  </div>
 </article>
 {% else %}<p>No active positions. Enter a standard long call or put manually; holdings are never imported.</p>{% endfor %}
 {% endblock %}

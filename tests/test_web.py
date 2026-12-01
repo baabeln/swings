@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from swings.auth import COOKIE
 from swings.calendar import Capability, Earnings, configuration_identity
 from swings.config import Config
+from swings.display import fixed, money, percent, when
 from swings.models import Position
 from swings.web import create_app
 
@@ -142,7 +143,7 @@ def test_persisted_position_lifecycle_and_validation(config: Config, quote_pair,
         assert client.post("/positions", data=data, follow_redirects=False).status_code == 303
         page = client.get("/")
         assert "SPY261230C00098000" in page.text and "no captured observation" in page.text
-        assert "$11.5000" in page.text and "$8.0000" in page.text
+        assert "$11.50" in page.text and "$8.00" in page.text
         key = re.search(r"/positions/([^/]+)/edit", page.text).group(1)
         assert client.get(f"/positions/{key}/edit").status_code == 200
         position = Position.model_validate_json(
@@ -169,7 +170,7 @@ def test_persisted_position_lifecycle_and_validation(config: Config, quote_pair,
             # A request already awaiting quotes may finish after the edit.
             app.state.store.put_document("analysis", key, analysis)
             page = client.get("/").text
-            assert "Local IV" not in page and "Observed bid" not in page
+            assert "Local IV" not in page and "Observed quote" not in page
             assert "refresh required" in page
         else:
             assert "Local IV" in client.get("/").text
@@ -182,11 +183,26 @@ def test_persisted_position_lifecycle_and_validation(config: Config, quote_pair,
         )
         page = client.get("/").text
         assert "Local IV" in page
-        assert f"position value ${round(option.bid * 100 * updated.quantity, 4)}" in page
+        assert f"<dt>Position value</dt><dd>{money(option.bid * 100 * updated.quantity)}" in page
         if "entry_cost" in changes:
-            assert "$13.8000" in page
+            assert "$13.80" in page
         assert client.post(f"/positions/{key}/close", data={"csrf": csrf}).status_code == 200
         assert "No active positions" in client.get("/").text
+
+
+def test_display_formatting() -> None:
+    assert money(-0.25982437333839276) == "-$0.26"
+    assert money(1955.0) == "$1,955.00"
+    assert money(30.7825, exact=True) == "$30.7825"
+    assert money(30.78, exact=True) == "$30.78"
+    assert money(-3369.0, signed=True) == "-$3,369.00"
+    assert money(12.5, signed=True) == "+$12.50"
+    assert money(None) == money(float("nan")) == "—"
+    assert fixed(0.49900888956080147, 3) == "0.499"
+    assert percent(0.3185, fraction=True) == "31.85%"
+    assert percent(-36.4847, signed=True) == "-36.48%"
+    assert when("2026-12-01T18:39:05.788802+00:00") == "Dec 1, 2026 12:39 PM CST"
+    assert when("2026-12-06T18:39:05+00:00", date_only=True) == "Dec 6, 2026"
 
 
 @pytest.mark.parametrize("source", ["contract", "details", ""])
