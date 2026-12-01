@@ -16,6 +16,7 @@ from swings.calendar import (
     Earnings,
     Exchange,
     capability_valid,
+    configuration_identity,
     quote_gate,
 )
 from swings.config import Config
@@ -58,10 +59,59 @@ class MarketWork:
             return result
         return Assumptions.model_validate_json(value)
 
-    def unavailable(self, key: str, now: datetime, reason: str) -> None:
+    def scan_inputs(self, symbol: str) -> dict[str, str | None]:
+        """Bind a scan to saved inputs without provider access or read-side mutations."""
+        return {
+            "configuration": configuration_identity(self.config),
+            "strategy": self.store.document("settings", "strategy"),
+            "assumptions": self.store.document("settings", "assumptions"),
+            "earnings": self.store.document("earnings", symbol),
+            "history": self.store.document("history", symbol),
+        }
+
+    def scan_view(self, symbol: str, now: datetime) -> dict[str, Any] | None:
+        """Qualify retained matches against current gates without altering their provenance."""
+        saved = self.store.document("scan", symbol)
+        if saved is None:
+            return None
+        result: dict[str, Any] = json.loads(saved)
+        inputs = self.scan_inputs(symbol)
+        reason = None
+        if result.get("inputs") != inputs:
+            reason = "saved inputs changed or were not bound to this scan"
+        elif not capability_valid(self.store, self.config):
+            reason = "production-data capability unverified"
+        elif not result.get("valid_until") or not (
+            datetime.fromisoformat(result["at"])
+            <= now
+            <= datetime.fromisoformat(result["valid_until"])
+        ):
+            reason = "quote evidence expired or scan is future-dated"
+        else:
+            earnings_json = inputs["earnings"]
+            earnings = Earnings.model_validate_json(earnings_json) if earnings_json else None
+            reason = earnings.exclusion(symbol, now) if earnings else "earnings unknown"
+            if reason is None:
+                try:
+                    if not self.exchange.is_open(now, symbol):
+                        reason = "regular session closed"
+                except CalendarUnavailable as error:
+                    reason = str(error)
+        if reason is not None:
+            explanation = f"Historical scan; provisional only: {reason}. Refresh required."
+            if result.get("reason"):
+                explanation += f" Scan reason: {result['reason']}"
+            result.update(eligible=False, reason=explanation)
+        return result
+
+    def unavailable(self, key: str, position: Position, now: datetime, reason: str) -> None:
         """Keep previous dated observations visible without mislabeling them as refreshed."""
         previous = self.store.document("analysis", key)
-        value = json.loads(previous) if previous else {"as_of": now.isoformat()}
+        value = (
+            json.loads(previous)
+            if previous
+            else {"as_of": now.isoformat(), "position_inputs": position.analysis_identity}
+        )
         value.update(state="unavailable", reason=reason, checked_at=now.isoformat())
         self.store.put_document("analysis", key, value)
 
@@ -72,6 +122,7 @@ class MarketWork:
         assumptions = self.assumptions(now)
         bid, ask = option.bid, option.ask
         result: dict[str, Any] = {
+            "position_inputs": position.analysis_identity,
             "state": "research only",
             "reason": quote_gate(underlying, option, now),
             "as_of": option.received_at.isoformat(),
@@ -199,8 +250,8 @@ class MarketWork:
                 batch = await self.provider.quotes(symbols[index : index + 100])
                 quotes.update({quote.symbol: quote for quote in batch})
         except MarketError as error:
-            for key, _ in positions:
-                self.unavailable(key, now, error.code)
+            for key, position in positions:
+                self.unavailable(key, position, now, error.code)
             raise
         verified = capability_valid(self.store, self.config)
         for key, position in positions:
@@ -222,9 +273,8 @@ class MarketWork:
     async def scan_symbol(self, symbol: str, now: datetime, *, daily: bool) -> None:
         """Capture bounded per-symbol research and only comparable validated daily IV."""
         assumptions = self.assumptions(now)
-        strategy = Strategy.model_validate_json(
-            self.store.document("settings", "strategy") or Strategy().model_dump_json()
-        )
+        inputs = self.scan_inputs(symbol)
+        strategy = Strategy.model_validate_json(inputs["strategy"] or Strategy().model_dump_json())
         try:
             self.exchange.option_close(symbol, now.astimezone(NEW_YORK).date())
         except CalendarUnavailable as error:
@@ -257,7 +307,7 @@ class MarketWork:
         raw_history = await self.provider.history(
             symbol, now.date() - timedelta(days=180), now.date()
         )
-        consistency = self.store.document("history", symbol)
+        consistency = inputs["history"]
         inconsistent = bool(consistency and json.loads(consistency).get("inconsistent"))
         history = normalize_history(
             raw_history, now.astimezone(NEW_YORK).date(), inconsistent=inconsistent
@@ -347,7 +397,7 @@ class MarketWork:
         context = iv_context(
             prior, comparable.iv, checked_at, self.exchange, coverage_start=coverage_start
         )
-        earnings_json = self.store.document("earnings", symbol)
+        earnings_json = inputs["earnings"]
         earnings = Earnings.model_validate_json(earnings_json) if earnings_json else None
         scan = screen(
             underlying,
@@ -363,8 +413,20 @@ class MarketWork:
         )
         rv20, rv20_reason = realized_volatility(history, 20)
         rv60, rv60_reason = realized_volatility(history, 60)
+        candidates = {candidate.contract for candidate in scan.candidates}
+        stamps = [
+            stamp
+            for quote in [
+                underlying,
+                *(option for option in options if option.symbol in candidates),
+            ]
+            for stamp in (quote.bid_at, quote.ask_at, quote.trade_at, quote.received_at)
+            if stamp is not None
+        ]
         result = {
             **asdict(scan),
+            "inputs": inputs,
+            "valid_until": min(stamps) + timedelta(seconds=120) if stamps else None,
             "context": asdict(context),
             "history": history.rejection or history.adjustment,
             "shelves": asdict(volume_shelves(history, underlying.last)),

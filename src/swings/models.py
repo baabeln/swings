@@ -41,6 +41,11 @@ class Position(BaseModel):
     projection: Literal["calendar", "trading"] = "calendar"
     rules: Rules = Field(default_factory=Rules)
 
+    @property
+    def analysis_identity(self) -> str:
+        """Bind cached financial values to their inputs, independently of alert rules."""
+        return self.model_dump_json(exclude={"rules"})
+
     @model_validator(mode="after")
     def standard_identity(self) -> Self:
         """Reject adjusted roots and inconsistent OCC identity rather than guessing."""

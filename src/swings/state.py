@@ -133,6 +133,10 @@ class Store:
             version = 1
             if old:
                 prior = Position.model_validate_json(old["body"])
+                if prior.analysis_identity != position.analysis_identity:
+                    connection.execute(
+                        "DELETE FROM documents WHERE kind='analysis' AND key=?", (key,)
+                    )
                 changed = (
                     prior.entry_cost != position.entry_cost
                     or prior.rules != position.rules
