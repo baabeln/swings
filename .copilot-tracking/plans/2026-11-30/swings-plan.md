@@ -598,6 +598,7 @@ Dependencies:
 * SMS or email may be set up if needed; Discord/Hermes remains the requested primary path.
 * The standalone implementation invocation authorizes local source implementation of the full plan. Deployment, trades, channel activation, holdings inspection and broker-account access remain excluded or operator-controlled.
 * The subsequent standalone `/rpi-implement` invocation resumes applicable `RV-001` through `RV-004` findings from [.copilot-tracking/reviews/logs/2026-11-30/swings-review.md](../../reviews/logs/2026-11-30/swings-review.md) as ordinary work against existing requirements. No narrower scope or deployment authorization was given; the prior review remains an unchanged historical assessment.
+* On 2026-12-01 the user requested fixes, commit and push. The application and disabled scaffold were published on feature branches because source-main publication would otherwise precede the required scaffold merge.
 
 ### Planning Decisions and Feedback
 
@@ -779,7 +780,7 @@ Implementation records command, scope and outcome in the current changes record:
 ## Handoff
 
 * Authoritative implementation state: full-plan standalone execution has completed all eligible local work. `P01`-`P05` and `P06-T01` are checked; `P06`/`P06-T02`/`P06-T03` remain unchecked for actual publication and operator activation.
-* Current candidate includes the four applicable Review repairs and fresh 105-case/static evidence. Earlier image smoke predates the final scanner-error clarification. The candidate is being published on a feature branch; the original Review is preserved, not reclassified or rerun.
+* Current candidate includes the four applicable Review repairs and fresh 105-case/static evidence. Earlier image smoke predates the final scanner-error clarification. Application commit `923f5ce46b9f46dd11f9bc409560f558ca1e40d3` was pushed to `fix/swings-review-findings`; the original Review is preserved, not reclassified or rerun.
 * Current changes record: [.copilot-tracking/changes/2026-11-30/swings-changes.md](../../changes/2026-11-30/swings-changes.md).
 * Operator reviews and merges the published homelab branch `feat/swings-private-stacks` at `6a1da65752bd70f52e3fd422045f6d8d9caf2672`, proves the merge, bootstraps private source/registry/CI secrets, then records actual passing immutable publication/staging-pin evidence for `P06-T02`. Continue `P06-T03` in the exact runbook order only afterward.
-* Full-plan Review is not ready while those requirements lack evidence. No live provider read/message, protected host action, source/image publication or deployment occurred during local implementation; no business-source divergence or unresolved design decision was introduced.
+* Full-plan Review is not ready while those requirements lack evidence. No live provider read/message, protected host action, source-main/image publication or deployment occurred; no business-source divergence or unresolved design decision was introduced.

@@ -15,7 +15,7 @@
 * Completed scope markers: `P01`, `P01-T01`, `P01-T02`, `P02`, `P02-T01`, `P02-T02`, `P03`, `P03-T01`, `P03-T02`, `P03-T03`, `P04`, `P04-T01`, `P04-T02`, `P05`, `P05-T01`, `P05-T02`, `P06-T01`.
 * All remaining active-plan markers: `P06`, `P06-T02`, `P06-T03`.
 * Current local evidence: Ruff, formatting, mypy, 105 pytest cases and `git diff --check` passed on 2026-12-01. A scanner-error regression failed before its fix and passed afterward.
-* Candidate identity: Seven changed source/test files on `03bfc170a343a9151ff2ad41c8c84eadcd5c31dd`; `git diff --binary -- src tests` SHA-256 is `dd238b1044e26851dc9562f5589b8c35048bdac0ccd526a8a938409626bf8538`. The earlier local image `swings:rv-fixes-20261130`, `sha256:ef0f83477506a1860a8b7681e50d83262fb4a0aaafc606bc53680da39eb3d6b3`, predates the final scanner-error clarification and was not rebuilt in this invocation.
+* Candidate identity: Application commit `923f5ce46b9f46dd11f9bc409560f558ca1e40d3` was pushed to `fix/swings-review-findings`. Its pre-commit `git diff --binary -- src tests` SHA-256 was `dd238b1044e26851dc9562f5589b8c35048bdac0ccd526a8a938409626bf8538`. The earlier local image `swings:rv-fixes-20261130`, `sha256:ef0f83477506a1860a8b7681e50d83262fb4a0aaafc606bc53680da39eb3d6b3`, predates the final scanner-error clarification and was not rebuilt in this invocation.
 * Venue update: The earlier shared-root capacity incident was no longer present on 2026-12-01; `df -h .` reported 498 GiB available.
 
 ## Execution Summary
@@ -220,7 +220,7 @@ Full-plan completion and deployment acceptance are not claimed. Scaffold merge, 
 
 ## Remaining Work
 
-* `P06-T02`: Actual source CI publication/staging pin, including a committed final source candidate; all eligible local code/image verification is complete with the stated venue limitation.
+* `P06-T02`: Review/merge the published source and scaffold branches in the documented order, then obtain actual source CI publication/staging-pin evidence. Final source checks are complete; the image CI run remains pending.
 * `P06-T03`: Operator capability/receiver/delivery/backup/staging/browser/promotion/host acceptance after publication.
 * `P06`: Remains unchecked until both tasks meet requirements. A later invocation resumes gated remaining tasks rather than restarting completed work.
 
@@ -233,7 +233,7 @@ Full-plan completion and deployment acceptance are not claimed. Scaffold merge, 
 ## Return-to-Caller State
 
 * Implementation execution: Eligible local repairs complete; full plan remains blocked on unchanged `P06` publication/activation gates.
-* Completed: `RV-001`/`P01-T02`, `RV-002`/`P03-T03`, `RV-003`/`P04-T01`, `RV-004`/`P04-T02`; twelve total tasks checked. The application candidate is being published on a feature branch rather than deploying from main.
+* Completed: `RV-001`/`P01-T02`, `RV-002`/`P03-T03`, `RV-003`/`P04-T01`, `RV-004`/`P04-T02`; twelve total tasks checked. Application and scaffold work were pushed to feature branches rather than deploying from main.
 * Validation: 105 app cases and Ruff/format/mypy passed on the final source/test candidate. Earlier image smoke used temporary local bind storage and predates the final scanner-error clarification. Unchanged Hermes/homelab checks retain their earlier passing evidence.
 * Plan updates: Applicable tasks/phases reopened/restored; concrete shared-boundary guidance and storage follow-up; no requirement/dependency/map/architecture change.
 * Business alignment: None required; no pending decision.
