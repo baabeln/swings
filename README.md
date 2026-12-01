@@ -46,5 +46,7 @@ operator confirmation of its visible message, private audience and applicable ri
 
 See [Operations](docs/OPERATIONS.md) for private deployment gates, protected secrets,
 receiver patch/rollback, model limits, diagnostics and consistent backup/restore.
+See [Mathematics](docs/MATH.md) for derivations of the pricing model, Greeks,
+implied volatility, scanner filters and alert hysteresis.
 The application is implemented locally; repository/registry bootstrap and actual
 homelab activation remain operator-controlled.
