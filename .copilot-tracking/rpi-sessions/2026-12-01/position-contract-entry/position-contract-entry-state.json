@@ -1,0 +1,29 @@
+{
+  "task_id": "position-contract-entry",
+  "task_slug": "position-contract-entry",
+  "session_name": "Position contract entry",
+  "parent_task": null,
+  "child_tasks": [{"task_id": "contract-entry-drafts", "task_slug": "contract-entry-drafts", "state_path": ".copilot-tracking/rpi-sessions/2026-12-01/position-contract-entry/contract-entry-drafts-state.json"}],
+  "mode": "automatic",
+  "active_phase": "Follow-up",
+  "status": "completed",
+  "session_status": "stopped",
+  "artifact_paths": {"research": ".copilot-tracking/research/2026-12-01/position-contract-entry-research.md", "plan": ".copilot-tracking/plans/2026-12-01/position-contract-entry-plan.md", "critique": ".copilot-tracking/reviews/plans/2026-12-01/position-contract-entry-plan-critique.md",   "changes": ".copilot-tracking/changes/2026-12-01/position-contract-entry-changes.md",   "review": ".copilot-tracking/reviews/logs/2026-12-01/position-contract-entry-review.md"},
+  "documents": {"research": [".copilot-tracking/research/2026-12-01/position-contract-entry-research.md"], "plan": [".copilot-tracking/plans/2026-12-01/position-contract-entry-plan.md"], "critique": [".copilot-tracking/reviews/plans/2026-12-01/position-contract-entry-plan-critique.md"],   "changes": [".copilot-tracking/changes/2026-12-01/position-contract-entry-changes.md"],   "review": [".copilot-tracking/reviews/logs/2026-12-01/position-contract-entry-review.md"]},
+  "confirmed_decisions": [
+    {"decision": "Automatic session scope", "status": "current", "evidence": "User request: either compute OCC identity or populate contract details from it; improve position entry only. Acceptance: both entry directions, validated persistence and existing behavior preserved. No deployment."},
+    {"decision": "Automatic progression boundary", "status": "through-review", "evidence": "Current autopilot authorization"},
+    {"decision": "Research decision participation", "status": "agent-owned", "evidence": "Autopilot"},
+    {"decision": "Planning decision participation", "status": "agent-owned", "evidence": "Autopilot"},
+    {"decision": "Review decision participation", "status": "agent-owned", "evidence": "Autopilot"},
+    {"decision": "Follow-up decision participation", "status": "agent-owned", "evidence": "Autopilot"},
+    {"decision": "Planning critique", "status": "standard", "evidence": "First-task default"},
+    {"decision": "Review step", "status": "run", "evidence": "First-task default"},
+    {"decision": "Subagent use", "status": "none", "evidence": "Bounded continuous trace handled directly"},
+    {"decision": "Canvas", "status": "current", "evidence": "instance rpi-position-contract-entry; handle P9KG; extensionId plugin:hve-core:rpi-workflow"},
+    {"decision": "Research disposition", "status": "executed", "evidence": "Research C1-C6; Ready; no blockers"}
+  ],
+  "blockers": [],
+  "next_action": null,
+  "prioritized_follow_ups": []
+}

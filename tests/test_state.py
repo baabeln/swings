@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from swings.cli import main
 from swings.config import Config
-from swings.models import Position
+from swings.models import ContractIdentity, Position
 from swings.state import Store
 from swings.web import create_app
 
@@ -90,6 +90,55 @@ def test_position_edits_and_outbox_are_atomic(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="closed"):
         store.save_position(position, now, position_id=key)
     store.close()
+
+
+@pytest.mark.parametrize(
+    ("contract", "symbol", "expiry", "side", "strike"),
+    [
+        (" spy   261218c00600000 ", "SPY", "2026-12-18", "call", 600),
+        ("AAPL280229P00150250", "AAPL", "2028-02-29", "put", 150.25),
+        ("ABCDEF690101C00000001", "ABCDEF", "2069-01-01", "call", 0.001),
+        ("X991231P99999999", "X", "2099-12-31", "put", 99999.999),
+    ],
+)
+def test_contract_identity_round_trip(contract, symbol, expiry, side, strike) -> None:
+    decoded = ContractIdentity.model_validate({"contract": contract})
+    encoded = ContractIdentity.model_validate(
+        {"symbol": symbol.lower(), "expiry": expiry, "side": side, "strike": strike}
+    )
+    assert decoded == encoded
+    position = Position.model_validate({"contract": contract, "quantity": 2, "entry_cost": 4.25})
+    assert position.symbol == symbol and position.expiry.isoformat() == expiry
+    assert position.side == side and position.strike == strike
+    assert position.contract == encoded.contract
+    assert Position.model_validate_json(position.model_dump_json()) == position
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"contract": "SPY261332C00600000"},
+        {"contract": "SPY260229C00600000"},
+        {"contract": "SPY1261218C00600000"},
+        {"contract": "SPY261218X00600000"},
+        {"contract": "SPY261218C00000000"},
+        {"contract": "SPY261218C0060000"},
+        {"contract": "SPY261218C00600000", "symbol": "AMD"},
+        {"contract": "SPY261218C00600000", "side": "put"},
+        {"contract": "SPY261218C00600000", "expiry": "2026-12-19"},
+        {"contract": "SPY261218C99999999", "strike": 99999.998},
+        {"symbol": "SPY", "expiry": "1999-12-31", "side": "call", "strike": 600},
+        {"symbol": "SPY", "expiry": "2100-01-01", "side": "put", "strike": 600},
+        {"symbol": "SPY", "expiry": "2026-12-18", "side": "call", "strike": 600.0001},
+        {"symbol": "SPY", "expiry": "2026-12-18", "side": "call", "strike": 100000},
+        {"symbol": "SPY", "expiry": "2026-12-18", "side": "call", "strike": float("nan")},
+        {"symbol": "SPY", "expiry": "2026-12-18", "side": "call"},
+        {},
+    ],
+)
+def test_contract_identity_rejects_invalid_input(values) -> None:
+    with pytest.raises(ValueError):
+        ContractIdentity.model_validate(values)
 
 
 def test_consistent_snapshot_restore(tmp_path: Path) -> None:

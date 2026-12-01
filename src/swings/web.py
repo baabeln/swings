@@ -38,7 +38,14 @@ from swings.calendar import (
 )
 from swings.config import Config
 from swings.market import MarketError, Tradier
-from swings.models import DEFAULT_WATCHLIST, SYMBOL_PATTERN, Position, Rules, Strategy
+from swings.models import (
+    DEFAULT_WATCHLIST,
+    SYMBOL_PATTERN,
+    ContractIdentity,
+    Position,
+    Rules,
+    Strategy,
+)
 from swings.notifications import Sender
 from swings.runtime import Runtime
 from swings.state import Store
@@ -57,14 +64,33 @@ def _text(form: FormData, key: str, default: str = "", *, strip: bool = True) ->
     return value.strip() if strip else value
 
 
+def _contract_identity(form: FormData) -> ContractIdentity:
+    source = _text(form, "identity_source")
+    if source not in ("", "details", "contract"):
+        raise ValueError("Choose contract details or OCC identity as the input source")
+    fields = ("contract",) if source == "contract" else ("symbol", "side", "strike", "expiry")
+    if not source:
+        fields = (*fields, "contract")
+    return ContractIdentity.model_validate(
+        {key: value for key in fields if (value := _text(form, key))}
+    )
+
+
+def _validation_message(error: ValueError) -> str:
+    return (
+        "; ".join(
+            f"{'.'.join(str(part) for part in item['loc']) or 'Contract'}: {item['msg']}"
+            for item in error.errors(include_input=False)
+        )
+        if isinstance(error, ValidationError)
+        else str(error)
+    )
+
+
 def _position(form: FormData) -> Position:
     return Position.model_validate(
         {
-            "symbol": _text(form, "symbol").upper(),
-            "contract": _text(form, "contract").upper(),
-            "side": _text(form, "side"),
-            "strike": float(_text(form, "strike")),
-            "expiry": _text(form, "expiry"),
+            **_contract_identity(form).model_dump(),
             "quantity": int(_text(form, "quantity")),
             "entry_cost": float(_text(form, "entry_cost")),
             "shelf": float(_text(form, "shelf")) if _text(form, "shelf") else None,
@@ -161,12 +187,7 @@ def create_app(
 
     @app.exception_handler(ValueError)
     async def invalid_input(request: Request, error: ValueError) -> Response:
-        message = (
-            "; ".join(item["msg"] for item in error.errors(include_input=False))
-            if isinstance(error, ValidationError)
-            else str(error)
-        )
-        return render(request, "error.html", status=400, message=message)
+        return render(request, "error.html", status=400, message=_validation_message(error))
 
     @app.exception_handler(MarketError)
     async def provider_error(request: Request, error: MarketError) -> Response:
@@ -270,7 +291,14 @@ def create_app(
 
     @app.get("/positions/new")
     async def new_position(request: Request, user: User) -> Response:
-        return render(request, "position.html", position=None, rules=Rules(), position_id=None)
+        return render(
+            request,
+            "position.html",
+            position=None,
+            rules=Rules(),
+            position_id=None,
+            identity_source="details",
+        )
 
     @app.get("/positions/{position_id}/edit")
     async def edit_position(request: Request, position_id: str, user: User) -> Response:
@@ -286,13 +314,42 @@ def create_app(
             position=position,
             rules=position.rules,
             position_id=position_id,
+            identity_source="details",
         )
+
+    @app.post("/positions/identity")
+    async def resolve_position_identity(request: Request, user: User) -> Response:
+        form = await request.form()
+        try:
+            contract = _contract_identity(form)
+        except ValueError as error:
+            return Response(
+                json.dumps({"error": _validation_message(error)}),
+                status_code=400,
+                media_type="application/json",
+            )
+        return Response(contract.model_dump_json(), media_type="application/json")
 
     @app.post("/positions")
     async def save_position(request: Request, user: User) -> Response:
         form = await request.form()
+        try:
+            position = _position(form)
+        except ValueError as error:
+            values = {key: _text(form, key) for key in form}
+            rules = {**Rules().model_dump(), **values, "enabled": values.get("enabled") == "true"}
+            return render(
+                request,
+                "position.html",
+                status=400,
+                position=values,
+                rules=rules,
+                position_id=_text(form, "position_id"),
+                identity_source=_text(form, "identity_source") or "details",
+                error=_validation_message(error),
+            )
         app.state.store.save_position(
-            _position(form), clock(), position_id=_text(form, "position_id") or None
+            position, clock(), position_id=_text(form, "position_id") or None
         )
         return RedirectResponse("/", status_code=303)
 

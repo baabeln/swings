@@ -1,0 +1,30 @@
+{
+  "task_id": "contract-entry-drafts",
+  "task_slug": "contract-entry-drafts",
+  "session_name": "Position contract entry",
+  "parent_task": {"task_id": "position-contract-entry", "task_slug": "position-contract-entry", "state_path": ".copilot-tracking/rpi-sessions/2026-12-01/position-contract-entry/position-contract-entry-state.json"},
+  "child_tasks": [],
+  "mode": "automatic",
+  "active_phase": "Follow-up",
+  "status": "completed",
+  "session_status": "stopped",
+  "artifact_paths": {"research": ".copilot-tracking/research/2026-12-01/position-contract-entry-research.md",   "plan": ".copilot-tracking/plans/2026-12-01/contract-entry-drafts-plan.md", "critique": null,   "changes": ".copilot-tracking/changes/2026-12-01/contract-entry-drafts-changes.md", "review": null},
+  "documents": {"research": [".copilot-tracking/research/2026-12-01/position-contract-entry-research.md"],   "plan": [".copilot-tracking/plans/2026-12-01/contract-entry-drafts-plan.md"], "critique": [],   "changes": [".copilot-tracking/changes/2026-12-01/contract-entry-drafts-changes.md"], "review": []},
+  "confirmed_decisions": [
+    {"decision": "Automatic session scope", "status": "current", "evidence": "Inherited unchanged from root position-contract-entry: either compute OCC identity or populate details; improve position entry only. Both directions, validated persistence and existing behavior preserved. No deployment. Root state .copilot-tracking/rpi-sessions/2026-12-01/position-contract-entry/position-contract-entry-state.json"},
+    {"decision": "Automatic progression boundary", "status": "through-review", "evidence": "Inherited current autopilot authorization"},
+    {"decision": "Research decision participation", "status": "agent-owned", "evidence": "Inherited root"},
+    {"decision": "Planning decision participation", "status": "agent-owned", "evidence": "Inherited root"},
+    {"decision": "Review decision participation", "status": "agent-owned", "evidence": "Root Review RD-001"},
+    {"decision": "Follow-up decision participation", "status": "agent-owned", "evidence": "Inherited root"},
+    {"decision": "Subagent use", "status": "none", "evidence": "Inherited bounded direct work"},
+    {"decision": "Planning critique", "status": "skip", "evidence": "Child default; root critique already completed"},
+    {"decision": "Review step", "status": "skip", "evidence": "Child default; one session Review already completed"},
+    {"decision": "Research disposition", "status": "reused", "evidence": "Root research C1-C6 plus RV-001 directly identify source clearing and accepted resolution; Ready, no missing evidence"},
+    {"decision": "Canvas", "status": "current", "evidence": "Inherited instance rpi-position-contract-entry; handle P9KG; extensionId plugin:hve-core:rpi-workflow"},
+    {"decision": "Session acceptance", "status": "complete", "evidence": "Parent Review RD-007 through RD-009; root 131 tests and lint/types/format/browser checks plus child regression before/after, full browser entry workflow and JS syntax. RV-001 resolved; no required work remains. Child validated but not reviewed."}
+  ],
+  "blockers": [],
+  "next_action": null,
+  "prioritized_follow_ups": []
+}

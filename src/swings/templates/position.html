@@ -1,27 +1,58 @@
 {% extends "base.html" %}
+{% block title %}{{ "Edit" if position_id else "Add" }} position · Swings{% endblock %}
 {% block content %}
-<h1>{{ "Edit" if position else "Add" }} manual position</h1>
-<p>Standard long calls/puts only, multiplier 100. Adjusted, short and multileg contracts are unsupported. Premium and cost inputs are dollars per share.</p>
-<form method="post" action="/positions" class="card grid">
+<h1>{{ "Edit" if position_id else "Add" }} position</h1>
+<p>Start with the contract details or paste an OCC identity. You only need one.</p>
+{% if error %}<div class="notice form-error" role="alert"><strong>Position not saved.</strong> {{ error }}</div>{% endif %}
+<form method="post" action="/positions" class="position-form" id="position-form">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <input type="hidden" name="position_id" value="{{ position_id or '' }}">
-  <label>Underlying symbol<input name="symbol" value="{{ position.symbol if position else '' }}" maxlength="6" required></label>
-  <label>Standard OCC contract identity<input name="contract" value="{{ position.contract if position else '' }}" maxlength="21" required></label>
-  <label>Option side<select name="side"><option value="call">Long call</option><option value="put" {% if position and position.side == "put" %}selected{% endif %}>Long put</option></select></label>
-  <label>Strike dollars<input name="strike" type="number" step="0.001" min="0.001" value="{{ position.strike if position else '' }}" required></label>
-  <label>Expiration date<input name="expiry" type="date" value="{{ position.expiry if position else '' }}" required></label>
-  <label>Positive whole contracts<input name="quantity" type="number" min="1" step="1" value="{{ position.quantity if position else 1 }}" required></label>
-  <label>Entered cost per share<input name="entry_cost" type="number" min="0.0001" step="0.0001" value="{{ position.entry_cost if position else '' }}" required></label>
-  <label>Optional supplied underlying shelf (not live evidence)<input name="shelf" type="number" min="0.0001" step="0.0001" value="{{ position.shelf or '' if position else '' }}"></label>
-  <label>Projection convention<select name="projection"><option value="calendar">Five calendar days (default)</option><option value="trading" {% if position and position.projection == "trading" %}selected{% endif %}>Five trading sessions</option></select></label>
-  <fieldset><legend>Alert rules (not orders)</legend>
-    <label><input name="enabled" type="checkbox" value="true" {% if rules.enabled %}checked{% endif %}> Rules enabled (delivery still requires operator activation)</label>
-    {% for name, label in [("profit_first","First profit fraction"),("profit_second","Second profit fraction"),("loss_fraction","Premium loss fraction"),("hysteresis","Re-arm recovery fraction")] %}
-    <label>{{ label }}<input name="{{ name }}" type="number" step="0.001" value="{{ rules[name] }}" required></label>
-    {% endfor %}
-    <label>Separate underlying technical stop<input name="technical_stop" type="number" min="0.0001" step="0.0001" value="{{ rules.technical_stop or '' }}"></label>
-    <label>Calendar-DTE reminder<input name="dte_days" type="number" min="0" max="365" value="{{ rules.dte_days }}" required></label>
+  <fieldset class="card">
+    <legend>1. Identify the contract</legend>
+    <fieldset class="entry-modes">
+      <legend>Enter using</legend>
+      <label><input type="radio" name="identity_source" value="details" {% if identity_source != "contract" %}checked{% endif %}> Build from details</label>
+      <label><input type="radio" name="identity_source" value="contract" {% if identity_source == "contract" %}checked{% endif %}> Paste OCC identity</label>
+    </fieldset>
+    <p id="identity-help" class="field-help">Only the selected source is used when saving. The other fields are filled automatically when JavaScript is available.</p>
+    <label>OCC contract identity
+      <input name="contract" value="{{ position.contract if position else '' }}" maxlength="21" placeholder="SPY261218C00600000" autocomplete="off" spellcheck="false" aria-describedby="identity-help contract-format">
+    </label>
+    <p id="contract-format" class="field-help">Compact or space-padded OCC format: underlying + YYMMDD + C/P + strike in thousandths.</p>
+    <div class="grid contract-fields">
+      <label>Underlying symbol<input name="symbol" value="{{ position.symbol if position else '' }}" maxlength="6" placeholder="SPY" autocomplete="off" spellcheck="false" aria-describedby="identity-help"></label>
+      <label>Option side<select name="side" aria-describedby="identity-help"><option value="call">Long call</option><option value="put" {% if position and position.side == "put" %}selected{% endif %}>Long put</option></select></label>
+      <label>Strike ($/share)<input name="strike" type="number" step="0.001" min="0.001" max="99999.999" value="{{ position.strike if position else '' }}" placeholder="600" aria-describedby="identity-help"></label>
+      <label>Expiration date<input name="expiry" type="date" min="2000-01-01" max="2099-12-31" value="{{ position.expiry if position else '' }}" aria-describedby="identity-help"></label>
+    </div>
+    <div class="contract-preview"><strong>Contract preview</strong><p id="contract-preview" role="status" aria-live="polite" aria-atomic="true">Enter details or paste an OCC identity to preview the contract.</p></div>
+    <p class="field-help">Standard long calls/puts only, multiplier 100. Adjusted, short and multileg contracts are unsupported. Identity conversion does not verify that a contract is listed.</p>
   </fieldset>
-  <button>Save position</button>
+  <fieldset class="card">
+    <legend>2. Your holding</legend>
+    <p class="field-help">Quantity and paid premium are not part of OCC identity. Enter your own cost, not the current quote.</p>
+    <div class="grid">
+      <label>Quantity (long contracts)<input name="quantity" type="number" min="1" max="1000000" step="1" value="{{ position.quantity if position else 1 }}" required></label>
+      <label>Entry cost ($/share)<input name="entry_cost" type="number" min="0.0001" step="0.0001" value="{{ position.entry_cost if position else '' }}" placeholder="e.g. 4.25" required></label>
+    </div>
+  </fieldset>
+  <details class="card" {% if error %}open{% endif %}>
+    <summary>Alert rules and analysis options</summary>
+    <p class="field-help">Defaults are ready to use. Alerts are not orders.</p>
+    <label>Optional supplied underlying shelf (not live evidence)<input name="shelf" type="number" min="0.0001" step="0.0001" value="{{ position.shelf or '' if position else '' }}"></label>
+    <label>Projection convention<select name="projection"><option value="calendar">Five calendar days (default)</option><option value="trading" {% if position and position.projection == "trading" %}selected{% endif %}>Five trading sessions</option></select></label>
+    <fieldset><legend>Alert rules (not orders)</legend>
+      <label><input name="enabled" type="checkbox" value="true" {% if rules.enabled %}checked{% endif %}> Rules enabled (delivery still requires operator activation)</label>
+      <div class="grid">
+        {% for name, label in [("profit_first","First profit fraction"),("profit_second","Second profit fraction"),("loss_fraction","Premium loss fraction"),("hysteresis","Re-arm recovery fraction")] %}
+        <label>{{ label }}<input name="{{ name }}" type="number" step="0.001" value="{{ rules[name] }}" required></label>
+        {% endfor %}
+        <label>Separate underlying technical stop<input name="technical_stop" type="number" min="0.0001" step="0.0001" value="{{ rules.technical_stop or '' }}"></label>
+        <label>Calendar-DTE reminder<input name="dte_days" type="number" min="0" max="365" value="{{ rules.dte_days }}" required></label>
+      </div>
+    </fieldset>
+  </details>
+  <div class="form-actions"><button>Save position</button><a href="/">Cancel</a></div>
 </form>
+<script src="/static/position.js" defer></script>
 {% endblock %}

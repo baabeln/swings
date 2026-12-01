@@ -1,14 +1,14 @@
 """Validated manual position and editable strategy inputs."""
 
-import math
 import re
 from datetime import date
+from decimal import Decimal
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 SYMBOL_PATTERN = r"[A-Z]{1,6}"
-CONTRACT_PATTERN = r"([A-Z]{1,6})(\d{6})([CP])(\d{8})"
+CONTRACT_PATTERN = r"([A-Z]{1,6}) *([0-9]{6})([CP])([0-9]{8})"
 DEFAULT_WATCHLIST = ("NVDA", "AMD", "CRWV", "SPY", "AAPL", "MSFT")
 
 
@@ -25,15 +25,68 @@ class Rules(BaseModel):
     hysteresis: float = Field(default=0.02, gt=0, le=0.5)
 
 
-class Position(BaseModel):
-    """A manual standard long option, in premium-per-share cost units."""
+class ContractIdentity(BaseModel):
+    """Resolve standard OCC identity from either its symbol or its component fields."""
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     symbol: str = Field(pattern=f"^{SYMBOL_PATTERN}$")
-    contract: str
+    contract: str = ""
     side: Literal["call", "put"]
-    strike: float = Field(gt=0)
+    strike: float = Field(gt=0, le=99999.999)
     expiry: date
+
+    @model_validator(mode="before")
+    @classmethod
+    def complete_identity(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            return value
+        values = value.copy()
+        for key in ("symbol", "contract"):
+            if isinstance(values.get(key), str):
+                values[key] = values[key].strip().upper()
+        contract = values.get("contract")
+        if contract:
+            if not isinstance(contract, str) or not (
+                match := re.fullmatch(CONTRACT_PATTERN, contract)
+            ):
+                raise ValueError("Only standard OCC long calls/puts are supported")
+            root, expiry, side, strike = match.groups()
+            try:
+                expiration = date(2000 + int(expiry[:2]), int(expiry[2:4]), int(expiry[4:6]))
+            except ValueError:
+                raise ValueError("OCC identity must contain a valid expiration date") from None
+            values["contract"] = f"{root}{expiry}{side}{strike}"
+            for key, decoded in (
+                ("symbol", root),
+                ("expiry", expiration),
+                ("side", "call" if side == "C" else "put"),
+                ("strike", int(strike) / 1000),
+            ):
+                if key not in values or values[key] in ("", None):
+                    values[key] = decoded
+        return values
+
+    @model_validator(mode="after")
+    def standard_identity(self) -> Self:
+        """Reject adjusted roots and inconsistent OCC identity rather than guessing."""
+        if not 2000 <= self.expiry.year <= 2099:
+            raise ValueError("OCC expiration year must be between 2000 and 2099")
+        strike = Decimal(str(self.strike)) * 1000
+        if strike != strike.to_integral_value():
+            raise ValueError("OCC strike must have no more than three decimal places")
+        contract = (
+            f"{self.symbol}{self.expiry:%y%m%d}"
+            f"{'C' if self.side == 'call' else 'P'}{int(strike):08d}"
+        )
+        if self.contract and self.contract != contract:
+            raise ValueError("Contract identity must match symbol, expiry, side and strike")
+        self.contract = contract
+        return self
+
+
+class Position(ContractIdentity):
+    """A manual standard long option, in premium-per-share cost units."""
+
     quantity: int = Field(gt=0, le=1_000_000, strict=True)
     entry_cost: float = Field(gt=0)
     multiplier: Literal[100] = 100
@@ -45,22 +98,6 @@ class Position(BaseModel):
     def analysis_identity(self) -> str:
         """Bind cached financial values to their inputs, independently of alert rules."""
         return self.model_dump_json(exclude={"rules"})
-
-    @model_validator(mode="after")
-    def standard_identity(self) -> Self:
-        """Reject adjusted roots and inconsistent OCC identity rather than guessing."""
-        match = re.fullmatch(CONTRACT_PATTERN, self.contract)
-        if not match:
-            raise ValueError("Only standard OCC long calls/puts are supported")
-        root, expiry, side, strike = match.groups()
-        if (
-            root != self.symbol
-            or expiry != self.expiry.strftime("%y%m%d")
-            or side != ("C" if self.side == "call" else "P")
-            or not math.isclose(int(strike) / 1000, self.strike, abs_tol=0.00001)
-        ):
-            raise ValueError("Contract identity must match symbol, expiry, side and strike")
-        return self
 
 
 class Strategy(BaseModel):

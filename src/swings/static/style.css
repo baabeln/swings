@@ -7,7 +7,7 @@ a { color: light-dark(#174da6, #a9ccff); }
 main { min-height: 70vh; }
 footer { border-top: 1px solid #888; padding-top: 1rem; margin-top: 2rem; }
 input, select, button, .button { font: inherit; padding: .6rem; border: 1px solid #888; border-radius: .3rem; max-width: 100%; }
-input:not([type=checkbox]), select { display: block; width: 100%; margin-top: .2rem; }
+input:not([type=checkbox]):not([type=radio]), select { display: block; width: 100%; margin-top: .2rem; }
 label { display: block; margin: .7rem 0; }
 button, .button { cursor: pointer; min-height: 2.75rem; }
 form { margin: .8rem 0; }
@@ -22,4 +22,19 @@ th, td { padding: .6rem; text-align: left; border: 1px solid #888; }
 :focus-visible { outline: 3px solid light-dark(#174da6, #a9ccff); outline-offset: 3px; }
 .skip { position: absolute; top: -5rem; }
 .skip:focus { top: .5rem; padding: .5rem; background: Canvas; }
+.position-form { max-width: 58rem; }
+.position-form legend, .position-form summary { font-weight: 650; }
+.position-form fieldset { min-width: 0; }
+.entry-modes { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; border: 0; padding: 0; }
+.entry-modes legend { font-weight: 400; }
+.entry-modes label { display: flex; align-items: center; gap: .5rem; min-height: 2.75rem; margin: .2rem 0; }
+.entry-modes input { margin: 0; }
+.field-help { font-size: .9rem; color: light-dark(#505761, #bbc2cc); }
+.contract-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+.contract-preview { border: 1px solid light-dark(#bbcce4, #53677f); background: light-dark(#f0f5fc, #192838); border-radius: .4rem; padding: .8rem 1rem; margin-top: 1rem; }
+.contract-preview p { margin: .3rem 0 0; overflow-wrap: anywhere; }
+.position-form input:disabled, .position-form select:disabled { opacity: 1; color: light-dark(#505761, #bbc2cc); background: light-dark(#f1f2f4, #252b34); }
+.form-error { color: light-dark(#9c1c24, #ffb4ba); }
+.position-form summary { cursor: pointer; min-height: 2.75rem; padding: .4rem 0; }
+.form-actions { display: flex; align-items: center; gap: 1.5rem; }
 @media (max-width: 35rem) { body { padding: .6rem; } header { gap: .6rem; } .card { padding: .7rem; } }

@@ -189,6 +189,141 @@ def test_persisted_position_lifecycle_and_validation(config: Config, quote_pair,
         assert "No active positions" in client.get("/").text
 
 
+@pytest.mark.parametrize("source", ["contract", "details", ""])
+def test_single_source_position_entry_and_edit(config: Config, source: str) -> None:
+    app = create_app(config)
+    with TestClient(app, base_url="https://testserver") as client:
+        csrf = _login(client)
+        contract = {"contract": " aapl  280229p00150250 "}
+        details = {
+            "symbol": "aapl",
+            "side": "put",
+            "expiry": "2028-02-29",
+            "strike": "150.25",
+        }
+        inputs = details if source == "details" else contract
+        data = {
+            "csrf": csrf,
+            "identity_source": source,
+            **inputs,
+            "quantity": "2",
+            "entry_cost": "4.25",
+            "enabled": "true",
+        }
+        response = client.post("/positions", data=data, follow_redirects=False)
+        assert response.status_code == 303, response.text
+        row = app.state.store.rows("SELECT id, body FROM positions")[0]
+        position = Position.model_validate_json(row["body"])
+        assert position.contract == "AAPL280229P00150250"
+        assert position.symbol == "AAPL" and position.side == "put"
+        assert position.strike == 150.25 and position.expiry.isoformat() == "2028-02-29"
+        assert position.quantity == 2 and position.entry_cost == 4.25
+        edit = client.get(f"/positions/{row['id']}/edit")
+        assert 'value="AAPL280229P00150250"' in edit.text
+        assert 'value="put" selected' in edit.text
+        # Source selection deliberately ignores stale fields from the other representation.
+        edited = {**data, "position_id": row["id"], "identity_source": source or "contract"}
+        if source == "details":
+            edited.update({"contract": position.contract, "strike": "151.125"})
+        else:
+            edited.update({**details, "contract": "AAPL280229C00151125"})
+        assert client.post("/positions", data=edited, follow_redirects=False).status_code == 303
+        updated = Position.model_validate_json(
+            app.state.store.rows("SELECT body FROM positions")[0]["body"]
+        )
+        assert updated.contract == f"AAPL280229{'P' if source == 'details' else 'C'}00151125"
+        assert updated.strike == 151.125
+        # Preview and save need no configured provider.
+        assert not config.tradier_key
+
+
+def test_position_identity_preview_is_private_and_validated(config: Config) -> None:
+    app = create_app(config)
+    with TestClient(app, base_url="https://testserver") as client:
+        assert (
+            client.post(
+                "/positions/identity",
+                data={"contract": "SPY261218C00600000"},
+                follow_redirects=False,
+            ).status_code
+            == 303
+        )
+        csrf = _login(client)
+        assert (
+            client.post(
+                "/positions/identity",
+                data={"contract": "SPY261218C00600000"},
+            ).status_code
+            == 403
+        )
+        response = client.post(
+            "/positions/identity",
+            data={"csrf": csrf, "identity_source": "contract", "contract": "spy261218c00600000"},
+        )
+        assert response.status_code == 200
+        assert response.json() == {
+            "symbol": "SPY",
+            "contract": "SPY261218C00600000",
+            "side": "call",
+            "strike": 600,
+            "expiry": "2026-12-18",
+        }
+        generated = client.post(
+            "/positions/identity",
+            data={
+                "csrf": csrf,
+                "identity_source": "details",
+                "symbol": "spy",
+                "expiry": "2026-12-18",
+                "strike": "600",
+                "side": "call",
+            },
+        )
+        assert generated.json() == response.json()
+        for inputs in (
+            {"contract": "SPY260229C00600000"},
+            {"contract": "SPY261218C00600000", "strike": "601"},
+            {"symbol": "SPY"},
+            {"identity_source": "unknown"},
+        ):
+            invalid = client.post("/positions/identity", data={"csrf": csrf, **inputs})
+            assert invalid.status_code == 400
+            assert invalid.json()["error"]
+        page = client.get("/positions/new")
+        assert 'src="/static/position.js"' in page.text
+        assert "Build from details" in page.text and "Paste OCC identity" in page.text
+        assert client.get("/static/position.js").status_code == 200
+        assert app.state.store.rows("SELECT * FROM positions") == []
+
+
+def test_position_validation_retains_fields(config: Config) -> None:
+    app = create_app(config)
+    with TestClient(app, base_url="https://testserver") as client:
+        csrf = _login(client)
+        response = client.post(
+            "/positions",
+            data={
+                "csrf": csrf,
+                "identity_source": "contract",
+                "contract": "BAD-OCC",
+                "quantity": "3",
+                "entry_cost": "4.25",
+                "profit_first": "0.3",
+                "shelf": "125",
+                "projection": "trading",
+            },
+        )
+        assert response.status_code == 400
+        assert 'role="alert"' in response.text and "Position not saved." in response.text
+        assert 'value="BAD-OCC"' in response.text
+        assert 'value="contract" checked' in response.text
+        assert 'value="4.25"' in response.text and 'value="3"' in response.text
+        assert 'value="0.3"' in response.text and 'value="125"' in response.text
+        assert 'value="trading" selected' in response.text
+        assert 'value="true" checked' not in response.text
+        assert app.state.store.rows("SELECT * FROM positions") == []
+
+
 def test_watchlist_settings_and_visible_not_configured_state(config: Config) -> None:
     app = create_app(config)
     with TestClient(app, base_url="https://testserver") as client:
