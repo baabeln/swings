@@ -3,15 +3,91 @@
 <h1>Explained washout scanner</h1>
 <p>Custom six-calendar-month IV rank is not percentile or 52-week rank. Historical coverage begins at the first successful enabled daily capture; no history is fabricated.</p>
 {% for scan in scans %}
-<article class="card"><h2>{{ scan.symbol }}</h2>
+<article class="card scanner-card"><h2>{{ scan.symbol }}</h2>
 {% if scan.result %}{% set r = scan.result %}
-<p>{{ "Eligible research matches" if r.eligible else "Not eligible" }} · {{ r.at }}. {{ r.reason or "" }}</p>
-{% for filter in r.filters or [] %}<p><strong>{{ filter.name }}: {{ filter.status }}</strong> — {{ filter.reason }}</p>{% endfor %}
-{% if r.context %}<p>IV coverage starts {{ r.context.coverage_start or "not yet" }}; {{ r.context.count }}/{{ r.context.expected }} prior sessions, {{ r.context.missing }} missing; earliest ready {{ r.context.ready_estimate or "after first capture + six months" }}. {{ r.context.reason or "" }}</p>{% endif %}
-{% if r.history %}<p>{{ r.history }}</p>{% endif %}
-{% if r.shelves %}<p>Approximate shelf: {{ r.shelves.levels or r.shelves.reason }}. {{ r.shelves.method }}</p>{% endif %}
-{% for c in r.candidates or [] %}<p>{{ c.contract }}: {{ "eligible" if r.eligible else "provisional only; filters do not pass" }}. Bid/ask {{ c.bid }}/{{ c.ask }}, midpoint entry {{ c.entry_midpoint }}, indicative entry {{ c.indicative_entry }}, suggested +15%/{{ c.target_15 }}, +25%/{{ c.target_25 }}. Local delta {{ c.delta }}, IV {{ c.iv }}, as of {{ c.as_of }}. {{ c.increment_reason }}.</p>{% else %}<p>No qualifying candidate. No order is suggested.</p>{% endfor %}
-{% for rejection in r.rejections or [] %}<p>{{ rejection.contract }}: {{ rejection.reason }}</p>{% endfor %}
+<p class="notice" role="status"><strong>{{ "Eligible research matches" if r.eligible else "Not eligible" }}</strong>{% if r.reason %} · {{ r.reason }}{% endif %}</p>
+<p class="field-help">Scan captured {{ r.at | when }}</p>
+
+{% if r.filters %}
+<section>
+  <h3>Eligibility checks</h3>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="{{ scan.symbol }} eligibility checks"><table>
+    <caption>All checks must pass before research matches are eligible</caption>
+    <thead><tr><th scope="col">Check</th><th scope="col">Result</th><th scope="col">Explanation</th></tr></thead>
+    <tbody>{% for filter in r.filters %}<tr><th scope="row">{{ filter.name | capitalize }}</th><td>{{ filter.status | capitalize }}</td><td>{{ filter.reason }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+</section>
+{% endif %}
+
+<div class="sections">
+{% if r.context %}
+<section>
+  <h3>IV history coverage</h3>
+  <dl class="facts">
+    <dt>Tracking since</dt><dd>{{ r.context.coverage_start | when(date_only=true) if r.context.coverage_start else "Not started" }}</dd>
+    <dt>Prior sessions</dt><dd>{{ r.context.count }} of {{ r.context.expected }} captured</dd>
+    <dt>Missing sessions</dt><dd>{{ r.context.missing }}</dd>
+    <dt>Earliest readiness</dt><dd>{{ r.context.ready_estimate | when(date_only=true) if r.context.ready_estimate else "Six months after first capture" }}</dd>
+  </dl>
+  {% if r.context.reason %}<p class="field-help">{{ r.context.reason }}</p>{% endif %}
+</section>
+{% endif %}
+{% if r.shelves or r.history %}
+<section>
+  <h3>Historical price context</h3>
+  {% if r.shelves %}
+  <dl class="facts">
+    <dt>Approximate shelves</dt><dd>{% for level in r.shelves.levels or [] %}{{ level | money }}{% if not loop.last %} / {% endif %}{% else %}{{ r.shelves.reason or "Unavailable" }}{% endfor %}</dd>
+  </dl>
+  <p class="field-help">{{ r.shelves.method }}</p>
+  {% endif %}
+  {% if r.history %}<p class="field-help">{{ r.history }}</p>{% endif %}
+</section>
+{% endif %}
+</div>
+
+<section>
+  <h3>Research candidates ({{ (r.candidates or []) | length }})</h3>
+  {% for c in r.candidates or [] %}
+  <section class="candidate">
+    <h4>{% if c.expiry is defined and c.strike is defined %}{{ scan.symbol }} {{ c.expiry | when(date_only=true) }} {{ c.strike | money }} call{% else %}{{ c.contract }}{% endif %}</h4>
+    <p class="field-help">{{ c.contract }} · {{ "Eligible research match" if r.eligible else "Provisional only; scan is not eligible" }}</p>
+    <div class="sections">
+      <dl class="facts">
+        <dt>Bid / ask</dt><dd>{{ c.bid | money }} / {{ c.ask | money }}</dd>
+        <dt>Midpoint entry</dt><dd>{{ c.entry_midpoint | money }}</dd>
+        <dt>Indicative entry</dt><dd>{{ c.indicative_entry | money }}</dd>
+        <dt>Target (+15%)</dt><dd>{{ c.target_15 | money }}</dd>
+        <dt>Target (+25%)</dt><dd>{{ c.target_25 | money }}</dd>
+      </dl>
+      <dl class="facts">
+        <dt>Local delta</dt><dd>{{ c.delta | fixed(3) }}</dd>
+        <dt>Implied volatility</dt><dd>{{ c.iv | percent(fraction=true) }}</dd>
+        <dt>Quote captured</dt><dd>{{ c.as_of | when }}</dd>
+      </dl>
+    </div>
+    <p class="field-help">{{ c.increment_reason }}. Indicative research prices per share, not executable quotes or sell fills.</p>
+  </section>
+  {% else %}<p>No qualifying candidate. No order is suggested.</p>{% endfor %}
+</section>
+
+{% if r.rejections %}
+<section>
+  <h3>Excluded contracts ({{ r.rejections | length }})</h3>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="{{ scan.symbol }} exclusion summary"><table>
+    <caption>Contract exclusions grouped by reason</caption>
+    <thead><tr><th scope="col">Reason</th><th scope="col">Contracts</th></tr></thead>
+    <tbody>{% for reason, rejections in r.rejections | groupby("reason") %}<tr><th scope="row">{{ reason }}</th><td>{{ rejections | length }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+  <details class="rejection-details">
+    <summary>Show all {{ r.rejections | length }} contract-level exclusions</summary>
+    <div class="table-wrap rejection-list" tabindex="0" role="region" aria-label="{{ scan.symbol }} contract-level exclusions"><table>
+      <thead><tr><th scope="col">Contract</th><th scope="col">Reason</th></tr></thead>
+      <tbody>{% for rejection in r.rejections %}<tr><th scope="row">{{ rejection.contract }}</th><td>{{ rejection.reason }}</td></tr>{% endfor %}</tbody>
+    </table></div>
+  </details>
+</section>
+{% endif %}
 {% else %}<p>Unavailable: no completed scan. IV coverage warming up; earnings metadata and live capability must be verified.</p>{% endif %}
 </article>
 {% endfor %}

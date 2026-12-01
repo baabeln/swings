@@ -62,9 +62,9 @@ def when(value: Any, *, date_only: bool = False) -> str:
         stamp = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
     except ValueError:
         return str(value)
-    if stamp.tzinfo is None:
+    if stamp.tzinfo is None and not date_only:
         return str(value)
-    local = stamp.astimezone(DISPLAY_ZONE)
+    local = stamp.astimezone(DISPLAY_ZONE) if stamp.tzinfo is not None else stamp
     day = f"{local:%b} {local.day}, {local.year}"
     if date_only:
         return day

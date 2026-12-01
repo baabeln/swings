@@ -203,6 +203,101 @@ def test_display_formatting() -> None:
     assert percent(-36.4847, signed=True) == "-36.48%"
     assert when("2026-12-01T18:39:05.788802+00:00") == "Dec 1, 2026 12:39 PM CST"
     assert when("2026-12-06T18:39:05+00:00", date_only=True) == "Dec 6, 2026"
+    assert when("2027-01-15", date_only=True) == "Jan 15, 2027"
+    assert when("2027-01-15") == "2027-01-15"
+
+
+@pytest.mark.parametrize("has_data", [True, False])
+def test_scanner_readable_results(config: Config, has_data: bool) -> None:
+    now = datetime(2026, 12, 1, 18, 39, 11, tzinfo=UTC)
+    app = create_app(config, clock=lambda: now)
+    with TestClient(app, base_url="https://testserver") as client:
+        _login(client)
+        store = app.state.store
+        store.put_document("watchlist", "current", ["NVDA"])
+        store.put_document(
+            "scan",
+            "NVDA",
+            {
+                "at": now.isoformat(),
+                "eligible": False,
+                "filters": [{"name": "earnings", "status": "fail", "reason": "earnings unknown"}],
+                "context": {
+                    "coverage_start": None,
+                    "count": 0,
+                    "expected": 127,
+                    "missing": 127,
+                    "ready_estimate": None,
+                    "reason": "warming up: six calendar months have not elapsed",
+                },
+                "shelves": {
+                    "levels": [176.32210416666666, 170.85902083333332] if has_data else [],
+                    "reason": None if has_data else "need 60 completed daily sessions",
+                    "method": "60 completed sessions; 40 equal bins",
+                },
+                "candidates": [
+                    {
+                        "contract": "NVDA270115C00150000",
+                        "expiry": "2027-01-15",
+                        "strike": 150.0,
+                        "bid": 15.15,
+                        "ask": 15.3,
+                        "entry_midpoint": 15.225000000000001,
+                        "indicative_entry": 15.225000000000001,
+                        "target_15": 17.50875,
+                        "target_25": 19.03125,
+                        "delta": 0.6390760944933992,
+                        "iv": 0.5201642636130123,
+                        "as_of": "2026-12-01T18:39:08+00:00",
+                        "increment_reason": "price increment unknown; not order-ready",
+                    }
+                ]
+                if has_data
+                else [],
+                "rejections": [
+                    {"contract": f"excluded-{i}", "reason": reason}
+                    for i, reason in enumerate(
+                        ["stale quote/trade"] * 100
+                        + ["only standard calls are scanner candidates"] * 50
+                        + ["<untrusted provider text>"]
+                    )
+                ]
+                if has_data
+                else [],
+            },
+        )
+        response = client.get("/scanner")
+        assert response.status_code == 200
+        page = response.text
+        assert "Not eligible" in page and "Historical scan; provisional only" in page
+        assert "Eligibility checks" in page and "earnings unknown" in page
+        assert "Dec 1, 2026 12:39 PM CST" in page
+        assert "Not started" in page and "0 of 127 captured" in page
+        assert "Six months after first capture" in page and "warming up" in page
+        if has_data:
+            assert "NVDA Jan 15, 2027 $150.00 call" in page
+            assert "$176.32 / $170.86" in page
+            assert "$15.15 / $15.30" in page and "$15.23" in page
+            assert "$17.51" in page and "$19.03" in page
+            assert "0.639" in page and "52.02%" in page
+            assert "not order-ready" in page and "not executable quotes" in page
+            assert "15.225000000000001" not in page
+            assert "0.6390760944933992" not in page
+            assert "Excluded contracts (151)" in page
+            assert '<th scope="row">stale quote/trade</th><td>100</td>' in page
+            assert (
+                '<th scope="row">only standard calls are scanner candidates</th><td>50</td>' in page
+            )
+            details = re.search(r'<details class="rejection-details">(.*?)</details>', page, re.S)
+            assert details is not None
+            assert "Show all 151 contract-level exclusions" in details[1]
+            assert len(re.findall(r'<th scope="row">excluded-', details[1])) == 151
+            assert "&lt;untrusted provider text&gt;" in page
+            assert "<untrusted provider text>" not in page
+        else:
+            assert "No qualifying candidate. No order is suggested." in page
+            assert "need 60 completed daily sessions" in page
+            assert "Excluded contracts" not in page
 
 
 @pytest.mark.parametrize("source", ["contract", "details", ""])
