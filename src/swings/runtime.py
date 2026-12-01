@@ -100,6 +100,49 @@ class Runtime:
             return False
         return now >= datetime.fromisoformat(rows[0]["updated_at"]) + timedelta(seconds=60)
 
+    def expected_jobs(self, now: datetime) -> dict[str, str]:
+        """Share current scheduled-work identities with readiness, excluding empty/closed work."""
+        if not self.config.polling_enabled:
+            return {}
+        symbols = set(self.work.watchlist()) | {
+            json.loads(row["body"])["symbol"]
+            for row in self.store.rows("SELECT body FROM positions WHERE closed=0")
+        }
+        if not symbols:
+            return {}
+        day = now.astimezone(NEW_YORK).date()
+        session = self.exchange.session(day)
+        if session is None:
+            return {}
+        jobs: dict[str, str] = {}
+        if session.scan_at <= now < session.closes:
+            jobs.update(("scan:" + symbol, day.isoformat()) for symbol in sorted(symbols))
+        closes = [session.closes]
+        for symbol in symbols:
+            try:
+                closes.append(self.exchange.option_close(symbol, day))
+            except CalendarUnavailable:
+                continue
+        if session.opens <= now < max(closes):
+            tick = int((now - session.opens).total_seconds() // (self.config.polling_minutes * 60))
+            jobs["poll"] = f"{day.isoformat()}:{tick}"
+        return jobs
+
+    def market_ready(self, now: datetime) -> bool:
+        """Retain historical diagnostics without letting irrelevant jobs poison readiness."""
+        try:
+            expected = self.expected_jobs(now)
+        except CalendarUnavailable:
+            logger.error("Market readiness failed; exchange calendar unavailable")
+            return False
+        return not any(
+            self.store.rows(
+                "SELECT 1 FROM jobs WHERE job=? AND session=? AND status='failed'",
+                (job, session),
+            )
+            for job, session in expected.items()
+        )
+
     async def step(self, now: datetime) -> None:
         """Evaluate only the current session/tick, never replay every missed tick."""
         self._heartbeat = self.monotonic()
@@ -141,38 +184,12 @@ class Runtime:
                 self._job("manual", requested["at"], now), name="swings-manual"
             )
             return
-        if not self.config.polling_enabled:
-            return
-        day = now.astimezone(NEW_YORK).date()
-        session = self.exchange.session(day)
-        if session is None:
-            return
-        if session.scan_at <= now < session.closes:
-            symbols = set(self.work.watchlist()) | {
-                json.loads(row["body"])["symbol"]
-                for row in self.store.rows("SELECT body FROM positions WHERE closed=0")
-            }
-            for symbol in symbols:
-                job = "scan:" + symbol
-                if self._due(job, day.isoformat(), now):
-                    self._market_task = asyncio.create_task(
-                        self._job(job, day.isoformat(), now), name="swings-scan"
-                    )
-                    return
-        closes = [session.closes]
-        for symbol in self.work.watchlist():
-            try:
-                closes.append(self.exchange.option_close(symbol, day))
-            except CalendarUnavailable:
-                continue
-        if not session.opens <= now < max(closes):
-            return
-        tick = int((now - session.opens).total_seconds() // (self.config.polling_minutes * 60))
-        tick_key = f"{day.isoformat()}:{tick}"
-        if self._due("poll", tick_key, now):
-            self._market_task = asyncio.create_task(
-                self._job("poll", tick_key, now), name="swings-poll"
-            )
+        for job, session in self.expected_jobs(now).items():
+            if self._due(job, session, now):
+                self._market_task = asyncio.create_task(
+                    self._job(job, session, now), name="swings-market"
+                )
+                return
 
     async def _dispatch(self) -> None:
         try:

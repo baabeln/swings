@@ -20,15 +20,25 @@ from swings.state import Store
 from swings.work import MarketWork
 
 
+@pytest.mark.parametrize(
+    "symbol,watchlist,day",
+    [
+        ("SPY", [], date(2026, 11, 30)),
+        ("SPY", ["AMD"], date(2026, 11, 30)),
+        ("AMD", [], date(2026, 11, 30)),
+        ("SPY", [], date(2026, 11, 27)),
+        ("AMD", [], date(2026, 11, 27)),
+    ],
+)
 async def test_current_tick_identity_restart_missed_ticks_and_closed_sessions(
-    config: Config,
+    config: Config, quote_pair, symbol, watchlist, day
 ) -> None:
-    enabled = replace(config, polling_enabled=True)
+    enabled = replace(config, polling_enabled=True, tradier_key="synthetic-token")
     path = config.data_dir / "monitor.db"
     initial = datetime(2026, 11, 30, 18, tzinfo=UTC)
     for now in (initial, initial, initial + timedelta(minutes=40)):
         store = Store(path)
-        store.put_document("watchlist", "current", [])
+        store.put_document("watchlist", "current", ["SPY"])
         provider = Tradier(enabled, store, clock=lambda value=now: value)
         exchange = Exchange()
         runtime = Runtime(
@@ -46,16 +56,50 @@ async def test_current_tick_identity_restart_missed_ticks_and_closed_sessions(
     store = Store(path)
     jobs = store.rows("SELECT * FROM jobs")
     assert len(jobs) == 2 and all(row["status"] == "complete" for row in jobs)
-    provider = Tradier(enabled, store, clock=lambda: initial)
+    observed = [initial]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        underlying, option = quote_pair(now=observed[0])
+        return httpx.Response(200, json={"quotes": {"quote": [underlying.raw, option.raw]}})
+
+    provider = Tradier(
+        enabled, store, transport=httpx.MockTransport(respond), clock=lambda: observed[0]
+    )
     runtime = Runtime(
         enabled,
         store,
         MarketWork(enabled, store, provider, Exchange()),
         Exchange(),
-        clock=lambda: initial,
+        clock=lambda: observed[0],
     )
     await runtime.step(datetime(2026, 11, 29, 18, tzinfo=UTC))
     assert len(store.rows("SELECT * FROM jobs")) == 2
+    store.put_document("watchlist", "current", watchlist)
+    key = store.save_position(
+        Position(
+            symbol=symbol,
+            contract=f"{symbol}261230C00098000",
+            side="call",
+            strike=98,
+            expiry=date(2026, 12, 30),
+            quantity=1,
+            entry_cost=10,
+        ),
+        initial,
+    )
+    session = Exchange().session(day)
+    observed[0] = session.closes + timedelta(minutes=5)
+    await runtime.step(observed[0])
+    await runtime.wait_market()
+    expected_count = 3 if symbol == "SPY" else 2
+    jobs = store.rows("SELECT * FROM jobs")
+    assert len(jobs) == expected_count and all(row["status"] == "complete" for row in jobs)
+    if symbol == "SPY":
+        assert json.loads(store.document("analysis", key))["bid"] > 0
+    observed[0] = Exchange().option_close(symbol, day)
+    await runtime.step(observed[0])
+    await runtime.wait_market()
+    assert len(store.rows("SELECT * FROM jobs")) == expected_count
     await runtime.close()
     await provider.close()
     store.close()
@@ -277,6 +321,8 @@ async def test_real_market_to_analysis_daily_archive_and_partial_scan(
     await work.scan_symbol("SPY", now, daily=True)
     scan = json.loads(store.document("scan", "SPY"))
     assert not scan["eligible"] and "warming" in scan["context"]["reason"]
+    assert datetime.fromisoformat(scan["valid_until"]) == now + timedelta(seconds=120)
+    assert scan["inputs"] == work.scan_inputs("SPY")
     archive = store.rows("SELECT * FROM iv_observations")
     assert len(archive) == 1 and len(json.loads(archive[0]["constituents"])) == 2
     assert (

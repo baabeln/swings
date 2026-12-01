@@ -181,15 +181,10 @@ def create_app(
         store: Store = app.state.store
         try:
             store.rows("SELECT 1")
+            healthy = app.state.runtime.healthy and app.state.runtime.market_ready(clock())
         except sqlite3.Error:
             logger.error("Local database readiness failed")
             return Response("not ready", status_code=503, media_type="text/plain")
-        failures = store.rows(
-            "SELECT status FROM jobs j WHERE status='failed' AND rowid=("
-            "SELECT rowid FROM jobs newest WHERE newest.job=j.job "
-            "ORDER BY updated_at DESC,rowid DESC LIMIT 1)"
-        )
-        healthy = app.state.runtime.healthy and (not config.polling_enabled or not failures)
         return Response(
             "ready" if healthy else "not ready",
             status_code=200 if healthy else 503,
@@ -240,15 +235,24 @@ def create_app(
     @app.get("/")
     async def dashboard(request: Request, user: User) -> Response:
         store: Store = app.state.store
-        positions = [
-            {
-                "id": row["id"],
-                "version": row["version"],
-                "position": Position.model_validate_json(row["body"]),
-                "analysis": _json_document(store, "analysis", row["id"]),
-            }
-            for row in store.rows("SELECT * FROM positions WHERE closed=0 ORDER BY updated_at DESC")
-        ]
+        positions = []
+        for row in store.rows("SELECT * FROM positions WHERE closed=0 ORDER BY updated_at DESC"):
+            position = Position.model_validate_json(row["body"])
+            analysis = _json_document(store, "analysis", row["id"])
+            if analysis and analysis.get("position_inputs") != position.analysis_identity:
+                analysis = {
+                    "state": "unavailable",
+                    "reason": "position inputs changed or unverified; refresh required",
+                    "as_of": analysis["as_of"],
+                }
+            positions.append(
+                {
+                    "id": row["id"],
+                    "version": row["version"],
+                    "position": position,
+                    "analysis": analysis,
+                }
+            )
         watchlist = _json_document(store, "watchlist", "current")
         return render(
             request,
@@ -307,7 +311,7 @@ def create_app(
             request,
             "scanner.html",
             scans=[
-                {"symbol": symbol, "result": _json_document(store, "scan", symbol)}
+                {"symbol": symbol, "result": app.state.runtime.work.scan_view(symbol, clock())}
                 for symbol in watchlist
             ],
         )
