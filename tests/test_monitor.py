@@ -1,5 +1,6 @@
 """Frozen clocks and real SQLite prove job identity, transactional episodes and composition."""
 
+import asyncio
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -11,7 +12,7 @@ import pytest
 
 from swings.calendar import Capability, Exchange, configuration_identity
 from swings.config import Config
-from swings.market import Tradier
+from swings.market import MarketError, Tradier
 from swings.models import Position, Rules
 from swings.monitor import evaluate_position, expire_events
 from swings.pricing import price, years_remaining
@@ -329,4 +330,59 @@ async def test_real_market_to_analysis_daily_archive_and_partial_scan(
         "underlying" in archive[0]["constituents"] and "assumptions" in archive[0]["constituents"]
     )
     await provider.close()
+    store.close()
+
+
+class _StubWork:
+    """Scan stub: one symbol fails upstream, another hangs past the job deadline."""
+
+    def __init__(self, store: Store, fail: str, hang: str | None = None) -> None:
+        self.store, self.fail, self.hang, self.scanned = store, fail, hang, []
+
+    def watchlist(self) -> list[str]:
+        return ["NVDA", "AMD", "CRWV", "SPY"]
+
+    async def poll_positions(self, now: datetime) -> None:
+        return None
+
+    async def scan_symbol(self, symbol: str, now: datetime, *, daily: bool) -> None:
+        if symbol == self.fail:
+            raise MarketError("upstream_unavailable")
+        if symbol == self.hang:
+            await asyncio.sleep(3600)
+        self.scanned.append(symbol)
+        self.store.put_document("scan", symbol, {"at": now.isoformat(), "eligible": False})
+
+
+async def test_manual_refresh_isolates_symbol_failures_and_explains_unreached(
+    config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 12, 1, 18, tzinfo=UTC)
+    store = Store(config.data_dir / "manual.db")
+    work = _StubWork(store, fail="AMD")
+    runtime = Runtime(config, store, work, Exchange(), clock=lambda: now)  # type: ignore[arg-type]
+    store.put_document("requests", "refresh", {"at": now.isoformat(), "status": "pending"})
+    await runtime.step(now)
+    await runtime.wait_market()
+    assert work.scanned == ["NVDA", "CRWV", "SPY"]
+    assert json.loads(store.document("scan", "AMD"))["reason"] == "upstream_unavailable"
+    job = store.rows("SELECT status, reason FROM jobs WHERE job='manual'")[0]
+    assert (job["status"], job["reason"]) == ("failed", "upstream_unavailable")
+    assert json.loads(store.document("requests", "refresh"))["status"] == "failed"
+
+    store.put_document("scan", "SPY", {"at": "older", "eligible": False})
+    with store.transaction() as connection:
+        connection.execute("DELETE FROM documents WHERE kind='scan' AND key='CRWV'")
+    work = _StubWork(store, fail="", hang="AMD")
+    runtime = Runtime(config, store, work, Exchange(), clock=lambda: now)  # type: ignore[arg-type]
+    real_timeout = asyncio.timeout
+    monkeypatch.setattr(asyncio, "timeout", lambda _: real_timeout(0.05))
+    later = (now + timedelta(minutes=1)).isoformat()
+    store.put_document("requests", "refresh", {"at": later, "status": "pending"})
+    await runtime.step(now)
+    await runtime.wait_market()
+    crwv = json.loads(store.document("scan", "CRWV"))["reason"]
+    assert crwv == "not scanned: refresh deadline exceeded before this symbol"
+    assert json.loads(store.document("scan", "SPY"))["at"] == "older"
+    await runtime.close()
     store.close()

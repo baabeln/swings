@@ -216,6 +216,7 @@ class Runtime:
                 (job, session, now.isoformat()),
             )
         status, reason = "complete", None
+        unscanned = list(self.work.watchlist()) if job == "manual" else []
         try:
             async with asyncio.timeout(120):
                 if job.startswith("scan:"):
@@ -223,26 +224,19 @@ class Runtime:
                 else:
                     await self.work.poll_positions(now)
                     if job == "manual":
-                        for symbol in self.work.watchlist():
-                            await self.work.scan_symbol(symbol, self.clock(), daily=False)
+                        first_failure = await self._manual_scans(unscanned)
+                        if first_failure is not None:
+                            status, reason = "failed", first_failure
         except TimeoutError:
             status, reason = "failed", "job_deadline_exceeded"
             logger.warning("Market job exceeded its bounded deadline")
+            self._mark_unscanned(unscanned, "refresh deadline exceeded before this symbol")
         except MarketError as error:
             status, reason = "failed", error.code
             logger.warning("Market job failed; code=%s", error.code)
             if job.startswith("scan:"):
-                self.store.put_document(
-                    "scan",
-                    job.removeprefix("scan:"),
-                    {
-                        "at": self.clock().isoformat(),
-                        "eligible": False,
-                        "reason": error.code,
-                        "filters": [],
-                        "candidates": [],
-                    },
-                )
+                self._scan_failed(job.removeprefix("scan:"), error.code)
+            self._mark_unscanned(unscanned, f"refresh stopped: {error.code}")
         except asyncio.CancelledError:
             status, reason = "failed", "interrupted shutdown; current work may retry after restart"
             raise
@@ -261,6 +255,39 @@ class Runtime:
                         "WHERE kind='requests' AND key='refresh'",
                         (status,),
                     )
+
+    async def _manual_scans(self, unscanned: list[str]) -> str | None:
+        """Scan each symbol independently so one provider error cannot hide later symbols."""
+        first_failure = None
+        while unscanned:
+            symbol = unscanned[0]
+            try:
+                await self.work.scan_symbol(symbol, self.clock(), daily=False)
+            except MarketError as error:
+                logger.warning("Manual scan failed; symbol=%s code=%s", symbol, error.code)
+                self._scan_failed(symbol, error.code)
+                first_failure = first_failure or error.code
+            unscanned.pop(0)
+        return first_failure
+
+    def _scan_failed(self, symbol: str, reason: str) -> None:
+        self.store.put_document(
+            "scan",
+            symbol,
+            {
+                "at": self.clock().isoformat(),
+                "eligible": False,
+                "reason": reason,
+                "filters": [],
+                "candidates": [],
+            },
+        )
+
+    def _mark_unscanned(self, symbols: list[str], reason: str) -> None:
+        """Explain never-reached symbols without overwriting an older dated scan."""
+        for symbol in symbols:
+            if self.store.document("scan", symbol) is None:
+                self._scan_failed(symbol, f"not scanned: {reason}")
 
     async def wait_market(self) -> None:
         """Join a currently dispatched bounded job, useful for shutdown/isolated acceptance."""
