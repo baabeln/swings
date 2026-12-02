@@ -7,13 +7,13 @@ import sqlite3
 import uuid
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO
 
 from dateutil.relativedelta import relativedelta
 
-from swings.models import Position
+from swings.models import AnyPosition, parse_position
 
 SCHEMA = (
     """CREATE TABLE positions (
@@ -49,11 +49,99 @@ SCHEMA = (
         client TEXT PRIMARY KEY, failures INTEGER NOT NULL, retry_at TEXT NOT NULL)""",
     "CREATE INDEX outbox_due ON outbox(status,next_attempt)",
 )
+MIGRATION_2 = (
+    """CREATE TABLE tickets (
+        id TEXT PRIMARY KEY, symbol TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('ENTRY_READY','FILLED','EXPIRED','DISMISSED')),
+        body TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL, position_id TEXT REFERENCES positions(id))""",
+    "CREATE INDEX tickets_open ON tickets(symbol,status,expires_at)",
+    """CREATE TABLE trades (
+        position_id TEXT PRIMARY KEY REFERENCES positions(id), body TEXT NOT NULL,
+        closed_at TEXT NOT NULL)""",
+    "ALTER TABLE outbox ADD COLUMN ticket_id TEXT REFERENCES tickets(id)",
+    "CREATE UNIQUE INDEX outbox_ticket ON outbox(ticket_id) WHERE ticket_id IS NOT NULL",
+)
+SCHEMA_VERSION = 2
+TICKET_STATUSES = ("ENTRY_READY", "FILLED", "EXPIRED", "DISMISSED")
 
 
 def encode(value: object) -> bytes:
     """Serialize immutable wire/storage JSON deterministically, rejecting NaN."""
     return json.dumps(value, separators=(",", ":"), sort_keys=True, allow_nan=False).encode()
+
+
+def write_position(
+    connection: sqlite3.Connection,
+    position: AnyPosition,
+    now: datetime,
+    *,
+    position_id: str | None = None,
+) -> str:
+    """Insert or edit a position inside the caller's transaction."""
+    key = position_id or str(uuid.uuid4())
+    old = connection.execute("SELECT * FROM positions WHERE id=?", (key,)).fetchone()
+    if position_id and (old is None or old["closed"]):
+        raise ValueError("Position is missing or closed; refresh the page")
+    version = 1
+    if old:
+        prior = parse_position(old["body"])
+        if prior.structure != position.structure:
+            raise ValueError("A position's structure cannot change; close it and add another")
+        if prior.analysis_identity != position.analysis_identity:
+            connection.execute("DELETE FROM documents WHERE kind='analysis' AND key=?", (key,))
+        changed = (
+            prior.basis != position.basis
+            or prior.rules != position.rules
+            or prior.legs != position.legs
+        )
+        version = old["version"] + int(changed)
+        if changed:
+            connection.execute(
+                "UPDATE outbox SET status='cancelled',reason='position edited' "
+                "WHERE position_id=? AND status NOT IN ('delivered','expired','cancelled')",
+                (key,),
+            )
+    connection.execute(
+        "INSERT INTO positions(id,body,version,updated_at) VALUES(?,?,?,?) "
+        "ON CONFLICT(id) DO UPDATE SET body=excluded.body,version=excluded.version,"
+        "updated_at=excluded.updated_at",
+        (key, position.model_dump_json(), version, now.isoformat()),
+    )
+    return key
+
+
+def insert_ticket(
+    connection: sqlite3.Connection,
+    symbol: str,
+    body: dict[str, object],
+    now: datetime,
+    expires_at: datetime,
+) -> str | None:
+    """Create one ENTRY_READY ticket unless the symbol is held or already has one open."""
+    held = connection.execute(
+        "SELECT 1 FROM positions WHERE closed=0 AND json_extract(body,'$.symbol')=?", (symbol,)
+    ).fetchone()
+    pending = connection.execute(
+        "SELECT 1 FROM tickets WHERE symbol=? AND status='ENTRY_READY' AND expires_at>?",
+        (symbol, now.isoformat()),
+    ).fetchone()
+    if held or pending or expires_at <= now:
+        return None
+    key = str(uuid.uuid4())
+    connection.execute(
+        "INSERT INTO tickets(id,symbol,status,body,created_at,expires_at,updated_at) "
+        "VALUES(?,?,'ENTRY_READY',?,?,?,?)",
+        (
+            key,
+            symbol,
+            encode(body).decode(),
+            now.isoformat(),
+            expires_at.isoformat(),
+            now.isoformat(),
+        ),
+    )
+    return key
 
 
 class Store:
@@ -74,14 +162,22 @@ class Store:
         try:
             with self.connection() as connection:
                 connection.execute("PRAGMA journal_mode=WAL")
+                version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if version > SCHEMA_VERSION:
+                raise RuntimeError("Database schema is newer; restore a compatible backup")
+            if 0 < version < SCHEMA_VERSION:
+                stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+                self.snapshot(path, path.with_name(f"{path.stem}.v{version}-{stamp}.db"))
             with self.transaction() as connection:
                 version = connection.execute("PRAGMA user_version").fetchone()[0]
-                if version > 1:
-                    raise RuntimeError("Database schema is newer; restore a compatible backup")
                 if version == 0:
                     for statement in SCHEMA:
                         connection.execute(statement)
-                    connection.execute("PRAGMA user_version=1")
+                    version = 1
+                if version == 1:
+                    for statement in MIGRATION_2:
+                        connection.execute(statement)
+                connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             path.chmod(0o600)
         except BaseException:
             self.close()
@@ -122,43 +218,16 @@ class Store:
             return list(connection.execute(query, parameters).fetchall())
 
     def save_position(
-        self, position: Position, now: datetime, *, position_id: str | None = None
+        self, position: AnyPosition, now: datetime, *, position_id: str | None = None
     ) -> str:
         """Persist a manual edit; intentional cost/rule/identity edits version the rules."""
-        key = position_id or str(uuid.uuid4())
         with self.transaction() as connection:
-            old = connection.execute("SELECT * FROM positions WHERE id=?", (key,)).fetchone()
-            if position_id and (old is None or old["closed"]):
-                raise ValueError("Position is missing or closed; refresh the page")
-            version = 1
-            if old:
-                prior = Position.model_validate_json(old["body"])
-                if prior.analysis_identity != position.analysis_identity:
-                    connection.execute(
-                        "DELETE FROM documents WHERE kind='analysis' AND key=?", (key,)
-                    )
-                changed = (
-                    prior.entry_cost != position.entry_cost
-                    or prior.rules != position.rules
-                    or prior.contract != position.contract
-                )
-                version = old["version"] + int(changed)
-                if changed:
-                    connection.execute(
-                        "UPDATE outbox SET status='cancelled',reason='position edited' "
-                        "WHERE position_id=? AND status NOT IN ('delivered','expired','cancelled')",
-                        (key,),
-                    )
-            connection.execute(
-                "INSERT INTO positions(id,body,version,updated_at) VALUES(?,?,?,?) "
-                "ON CONFLICT(id) DO UPDATE SET body=excluded.body,version=excluded.version,"
-                "updated_at=excluded.updated_at",
-                (key, position.model_dump_json(), version, now.isoformat()),
-            )
-        return key
+            return write_position(connection, position, now, position_id=position_id)
 
-    def close_position(self, position_id: str, now: datetime) -> None:
-        """Close a position and invalidate every unsent event atomically."""
+    def close_position(
+        self, position_id: str, now: datetime, *, trade: dict[str, object] | None = None
+    ) -> None:
+        """Close a position, journal an optional realized exit, and invalidate unsent events."""
         with self.transaction() as connection:
             result = connection.execute(
                 "UPDATE positions SET closed=1,updated_at=? WHERE id=? AND closed=0",
@@ -171,6 +240,70 @@ class Store:
                 "WHERE position_id=? AND status!='delivered'",
                 (position_id,),
             )
+            if trade is not None:
+                connection.execute(
+                    "INSERT INTO trades VALUES(?,?,?)",
+                    (position_id, encode(trade).decode(), now.isoformat()),
+                )
+
+    def ticket(self, ticket_id: str) -> sqlite3.Row | None:
+        """Return one stored ticket row."""
+        rows = self.rows("SELECT * FROM tickets WHERE id=?", (ticket_id,))
+        return rows[0] if rows else None
+
+    def tickets(self, limit: int = 100) -> list[sqlite3.Row]:
+        """Newest tickets first, bounded."""
+        return self.rows("SELECT * FROM tickets ORDER BY created_at DESC LIMIT ?", (limit,))
+
+    def fill_ticket(
+        self,
+        ticket_id: str,
+        position: AnyPosition,
+        now: datetime,
+        *,
+        filled_at: datetime | None = None,
+    ) -> str:
+        """Atomically mark an actionable ticket FILLED and create its monitored position."""
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT symbol FROM tickets WHERE id=? AND status='ENTRY_READY' AND expires_at>?",
+                (ticket_id, now.isoformat()),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Ticket is not actionable: already filled, dismissed or expired")
+            if row["symbol"] != position.symbol:
+                raise ValueError("Filled position symbol must match the ticket")
+            key = write_position(connection, position, now)
+            connection.execute(
+                "UPDATE tickets SET status='FILLED',position_id=?,updated_at=?,"
+                "body=json_set(body,'$.filled_at',?) WHERE id=? AND status='ENTRY_READY'",
+                (key, now.isoformat(), (filled_at or now).isoformat(), ticket_id),
+            )
+            return key
+
+    def dismiss_ticket(self, ticket_id: str, now: datetime) -> None:
+        """Retire an actionable ticket without a position."""
+        with self.transaction() as connection:
+            result = connection.execute(
+                "UPDATE tickets SET status='DISMISSED',updated_at=? "
+                "WHERE id=? AND status='ENTRY_READY'",
+                (now.isoformat(), ticket_id),
+            )
+            if result.rowcount != 1:
+                raise ValueError("Ticket is not actionable")
+
+    def expire_tickets(self, now: datetime) -> int:
+        """Retire entry tickets whose quote-session window has passed."""
+        with self.transaction() as connection:
+            return connection.execute(
+                "UPDATE tickets SET status='EXPIRED',updated_at=? "
+                "WHERE status='ENTRY_READY' AND expires_at<=?",
+                (now.isoformat(), now.isoformat()),
+            ).rowcount
+
+    def trades(self) -> list[sqlite3.Row]:
+        """Realized-exit journal, oldest first."""
+        return self.rows("SELECT * FROM trades ORDER BY closed_at")
 
     def put_document(self, kind: str, key: str, value: object) -> None:
         """Persist small validated settings, metadata or sanitized diagnostic records."""

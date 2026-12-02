@@ -101,6 +101,52 @@ unsupported sessions/expiries and unverified increments fail closed.
 Trading hours include dated reviewed symbol-specific rules; expired review windows
 or exchange-calendar horizons require an explicit source-backed refresh.
 
+### Scans, entry tickets and structures
+
+When polling is enabled and the exchange session is supported, the runtime runs:
+
+* **Open scan** (09:45 ET, after the open plus 15 minutes): one `open-scan:SYMBOL`
+  job per watchlist symbol until the pre-close scan. Open scans run only while
+  production-data capability is verified, so an unverified deployment makes no
+  extra provider calls.
+* **Pre-close scan** (15:45 ET, `Session.scan_at`): one `scan:SYMBOL` job per
+  watchlist or held symbol, as before.
+* **Position poll**: one batched quote request per `SWINGS_POLLING_MINUTES` tick for
+  every held underlying and option leg, including both spread legs and covered
+  calls.
+
+Jobs run one at a time inside the single process, and the Tradier client's
+per-minute budget throttles them. A failed scan marks its symbol and job failed;
+it does not invent a result.
+
+A scan that passes every filter with a candidate writes one `ENTRY_READY` ticket
+and one outbox alert, in a single transaction. The alert links only to
+`<application origin>/tickets/<uuid>`; sanitization removes every other link.
+
+* A symbol that is held, or already has an open ticket, gets no new ticket.
+* Tickets expire at that day's option close.
+* An expired, dismissed or filled ticket's unsent alert is cancelled before
+  delivery.
+* Swings never places an order. `/tickets/<id>` shows Fidelity Trader+ fields to
+  enter manually.
+
+Logging the actual fill creates the monitored position atomically. A repeated or
+late fill is rejected.
+
+* **Structures:** `/structures/new` records bull call debit spreads, bull put
+  credit spreads and covered calls.
+* **Exits:** `/positions/<id>` shows the exit plan and records the actual exit
+  into `/journal`.
+* **Earnings:** `/earnings` shows `VALID`, `EXPIRING SOON` (under 48 hours) or
+  `STALE` for each watchlist and held symbol. Its one-step form stamps dated
+  knowledge, valid for seven days, with a source. The dashboard banners
+  non-valid symbols. Earnings are never fetched automatically.
+
+`swings scan [--symbol SPY ...]` runs one explicit operator scan using the same
+filters, tickets and outbox. Because the database lease allows one active
+instance, run it only while the server is stopped, for example on a restored copy
+or during staging acceptance.
+
 ### Retention and capacity
 
 Raw response captures are retained for seven days; selected daily IV constituents
@@ -279,6 +325,49 @@ Swings outbox and Hermes receipts as a pair; never turn an unknown send into a
 delivered assertion. Old events expire rather than replaying market history.
 Test a new app image against a copy first. A schema newer than the running code
 fails closed; downgrade requires the compatible pre-upgrade snapshot and image.
+Opening a schema-1 database with this release writes an automatic pre-upgrade
+snapshot next to it (`swings.v1-<UTC>.db`). Then it adds the `tickets` and
+`trades` tables and links outbox entries to tickets. To roll back, stop the tier
+and restore that snapshot with `swings restore` into a new path. Then run the
+previous image against the restored path.
+
+### Single-host Compose (`compose.yaml`)
+
+For a host that builds from this checkout, `compose.yaml` runs one read-only,
+capability-free container as uid 1000. It mounts `/srv/swings/data` (NVMe) as
+`/data`, where the SQLite database runs in WAL mode. It joins the external
+`platform-net` network and only exposes 8080 there, never on the host. The
+CI-pinned NAS deployment in the homelab repository stays authoritative for
+production tiers; this file does not replace its promotion flow.
+
+```sh
+sudo install -d -o 1000 -g 1000 -m 0700 /srv/swings/data /srv/swings/data/snapshots
+sudo install -m 0600 deploy/swings.env.example /srv/swings/swings.env  # then edit
+docker network create platform-net   # once, if the proxy has not created it
+docker compose up -d --build
+```
+
+`SWINGS_DATA_PATH` and `SWINGS_ENV_FILE` override the host paths. The
+container keeps one uvicorn worker, so the monitor and scanner loops share the
+single SQLite writer.
+
+`deploy/systemd/swings-backup.{service,timer}` take a daily consistent snapshot
+at 06:30 UTC into `/srv/swings/data/snapshots/swings-YYYY-MM-DD.db` and copy it to
+`/srv/backups`:
+
+```sh
+sudo cp deploy/systemd/swings-backup.* /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now swings-backup.timer
+```
+
+The helper refuses overwrites, so each dated output must be new, and a second
+same-day run fails visibly. Still prove a restore from `/srv/backups` before
+production enable.
+
+`deploy/Caddyfile.example` routes `swings.abelnhome.com` to `swings:8080` on
+`platform-net` behind Authentik forward auth. Private HTTPS and SSO stay in front
+of the application login as defense in depth. They do not replace it, and
+`/healthz` bypasses SSO so the health checker can reach it.
 
 ## Ordered rollout and host proof
 

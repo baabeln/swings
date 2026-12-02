@@ -5,6 +5,7 @@ import asyncio
 import getpass
 import logging
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 
 import uvicorn
@@ -12,10 +13,11 @@ from argon2 import PasswordHasher
 
 from swings.calendar import Exchange, diagnose_capability
 from swings.config import Config
-from swings.market import Tradier
+from swings.market import MarketError, Tradier
 from swings.notifications import Sender
 from swings.state import Store
 from swings.web import create_app
+from swings.work import MarketWork
 
 
 async def _capability(config: Config, symbol: str, rights: bool) -> None:
@@ -63,6 +65,33 @@ async def _notification(config: Config, args: argparse.Namespace) -> None:
         store.close()
 
 
+async def _scan(config: Config, symbols: list[str] | None) -> None:
+    """One explicit operator scan while the server is stopped; tickets use the same outbox."""
+    if not config.tradier_key:
+        raise SystemExit("Tradier is not configured; nothing was scanned")
+    store = Store(config.data_dir / "swings.db")
+    provider = Tradier(config, store)
+    failed = False
+    try:
+        work = MarketWork(config, store, provider, Exchange())
+        for symbol in symbols or work.watchlist():
+            try:
+                await work.scan_symbol(symbol.upper(), datetime.now(UTC), daily=False)
+            except MarketError as error:
+                failed = True
+                logging.warning("Scan failed; symbol=%s code=%s", symbol, error.code)
+                continue
+            logging.warning("Scanned symbol=%s", symbol)
+        open_tickets = store.rows("SELECT id,symbol FROM tickets WHERE status='ENTRY_READY'")
+        for row in open_tickets:
+            logging.warning("ENTRY_READY ticket=%s symbol=%s", row["id"], row["symbol"])
+    finally:
+        await provider.close()
+        store.close()
+    if failed:
+        raise SystemExit(1)
+
+
 def main() -> None:
     """Start one server or write a protected password hash using hidden input."""
     parser = argparse.ArgumentParser(prog="swings")
@@ -73,6 +102,10 @@ def main() -> None:
     capability = commands.add_parser("capability")
     capability.add_argument("--symbol", default="SPY")
     capability.add_argument("--confirm-rights", action="store_true", required=True)
+    scan = commands.add_parser(
+        "scan", help="scan the watchlist once; run only while the server is stopped"
+    )
+    scan.add_argument("--symbol", action="append", help="scan only this symbol (repeatable)")
     backup = commands.add_parser("backup")
     backup.add_argument("--database", type=Path, required=True)
     backup.add_argument("--output", type=Path, required=True)
@@ -106,6 +139,9 @@ def main() -> None:
     config = Config.from_env()
     if args.command == "capability":
         asyncio.run(_capability(config, args.symbol, args.confirm_rights))
+        return
+    if args.command == "scan":
+        asyncio.run(_scan(config, args.symbol))
         return
     if args.command.startswith("notification-"):
         asyncio.run(_notification(config, args))

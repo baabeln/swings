@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}{{ position.label }} · Swings{% endblock %}
+{% block content %}
+<h1>{{ position.label }}{% if closed %} <span class="badge">closed</span>{% endif %}</h1>
+{% if ticket_id %}<p>From <a href="/tickets/{{ ticket_id }}">entry ticket</a>.</p>{% endif %}
+<dl class="facts">
+  <dt>Structure</dt><dd>{{ position.structure }}</dd>
+  <dt>Legs</dt><dd>{{ position.legs | join(", ") }}</dd>
+  <dt>Size</dt><dd>{{ position.size }} × {{ position.multiplier }}</dd>
+  <dt>Entry (per share)</dt><dd>{{ position.basis | money(exact=true) }}</dd>
+  <dt>Underlying stop</dt><dd>{{ position.rules.technical_stop | money if position.rules.technical_stop else "not set" }}</dd>
+</dl>
+{% if analysis %}
+<p class="notice" role="status"><strong>{{ analysis.state | capitalize }}:</strong> {{ analysis.reason or "dated model estimates" }} · checked {{ (analysis.display_at or analysis.as_of) | when }}</p>
+{% if analysis.value is defined %}<p>Executable {{ analysis.executable }}: {{ analysis.value | money }}/share; P/L {{ analysis.pnl | money(signed=true) }} ({{ analysis.return_pct | percent(signed=true) }}).</p>{% endif %}
+{% if analysis.greeks is defined and analysis.greeks %}<p>Greeks ({{ analysis.greeks_label or "per share" }}): Δ {{ analysis.greeks.delta | fixed(3) }}, Γ {{ analysis.greeks.gamma | fixed(4) }}, Θ {{ analysis.greeks.theta_per_day | money }}/day, vega {{ analysis.greeks.vega_per_point | money }}/pt.</p>{% endif %}
+{% if analysis.scenarios is defined %}
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scenarios"><table>
+  <caption>{{ analysis.scenario_label or "Premium per share" }}; model projections, not forecasts</caption>
+  <thead><tr><th scope="col">Scenario</th><th scope="col">Spot</th><th scope="col">Value/share</th></tr></thead>
+  <tbody>{% for s in analysis.scenarios %}<tr><th scope="row">{{ s.label }}</th><td>{{ s.spot | money }}</td><td>{{ s.premium | money }}</td></tr>{% endfor %}</tbody>
+</table></div>
+{% endif %}
+{% endif %}
+{% if entry %}<section class="card"><h2>{{ entry.title }}</h2><dl class="facts">{% for step in entry.steps %}<dt>{{ step.field }}</dt><dd><code>{{ step.value }}</code></dd>{% endfor %}</dl>{% for note in entry.notes %}<p class="field-help">{{ note }}</p>{% endfor %}</section>{% endif %}
+<section class="card"><h2>{{ exit.title }}</h2><dl class="facts">{% for step in exit.steps %}<dt>{{ step.field }}</dt><dd><code>{{ step.value }}</code></dd>{% endfor %}</dl>{% for note in exit.notes %}<p class="field-help">{{ note }}</p>{% endfor %}</section>
+{% if trade %}<p>Realized {{ trade.dollars | money(signed=true) }} ({{ trade.return_pct | percent(signed=true) }}) at {{ trade.exit | money }} on {{ trade.closed_at | when }}.</p>{% endif %}
+{% if not closed %}
+<form method="post" action="/positions/{{ position_id }}/close" class="card grid">
+  <h2>Record exit</h2>
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Actual exit price per share ({{ "credit received to close" if position.structure == "long" or (position.structure == "vertical" and position.direction == "debit") else "debit paid to close" }}; blank closes without journaling)<input name="exit_price" inputmode="decimal"></label>
+  <label>Closed at (ISO timestamp with UTC offset; blank means now)<input name="closed_at"></label>
+  <button>Close position</button>
+</form>
+{% endif %}
+{% endblock %}

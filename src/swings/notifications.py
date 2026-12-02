@@ -338,6 +338,7 @@ class Sender:
         if (
             not rows
             or rows[0]["position_id"] is not None
+            or rows[0]["ticket_id"] is not None
             or json.loads(rows[0]["body"]).get("text") != SYNTHETIC_TEXT
         ):
             raise ValueError("Only an existing synthetic probe may be explicitly retried")

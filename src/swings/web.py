@@ -38,14 +38,19 @@ from swings.calendar import (
 )
 from swings.config import Config
 from swings.display import FILTERS
+from swings.guide import entry_guide, exit_guide, structure_entry_guide
+from swings.journal import realized, summarize
 from swings.market import MarketError, Tradier
 from swings.models import (
     DEFAULT_WATCHLIST,
     SYMBOL_PATTERN,
     ContractIdentity,
+    CoveredCall,
     Position,
     Rules,
     Strategy,
+    VerticalSpread,
+    parse_position,
 )
 from swings.notifications import Sender
 from swings.runtime import Runtime
@@ -57,6 +62,9 @@ templates = Jinja2Templates(directory=ROOT / "templates")
 templates.env.filters.update(FILTERS)
 User = Annotated[Identity, Depends(authenticated)]
 logger = logging.getLogger(__name__)
+
+
+OPTIONAL_STRATEGY = frozenset({"washout_sigma", "iv_premium"})
 
 
 def _text(form: FormData, key: str, default: str = "", *, strip: bool = True) -> str:
@@ -112,9 +120,102 @@ def _position(form: FormData) -> Position:
     )
 
 
+def _optional_float(form: FormData, key: str) -> float | None:
+    value = _text(form, key)
+    return float(value) if value else None
+
+
+def _structure(form: FormData) -> VerticalSpread | CoveredCall:
+    kind = _text(form, "structure")
+    stop = _optional_float(form, "technical_stop")
+    common = {
+        "symbol": _text(form, "symbol").upper(),
+        "expiry": _text(form, "expiry"),
+        "shelf": _optional_float(form, "shelf"),
+        "rules": Rules(technical_stop=stop, dte_days=int(_text(form, "dte_days", "14"))),
+    }
+    if kind == "vertical":
+        return VerticalSpread.model_validate(
+            {
+                **common,
+                "side": _text(form, "side"),
+                "long_strike": float(_text(form, "long_strike")),
+                "short_strike": float(_text(form, "short_strike")),
+                "quantity": int(_text(form, "quantity")),
+                "net_premium": float(_text(form, "net_premium")),
+            }
+        )
+    if kind == "covered_call":
+        return CoveredCall.model_validate(
+            {
+                **common,
+                "short_strike": float(_text(form, "short_strike")),
+                "contracts": int(_text(form, "contracts")),
+                "shares_held": int(_text(form, "shares_held")),
+                "share_cost_basis": float(_text(form, "share_cost_basis")),
+                "credit_received": float(_text(form, "credit_received")),
+            }
+        )
+    raise ValueError("Choose a vertical spread or covered call")
+
+
+def _earnings_rows(store: Store, symbols: list[str], now: datetime) -> list[dict[str, Any]]:
+    rows = []
+    for symbol in symbols:
+        raw = store.document("earnings", symbol)
+        earnings = Earnings.model_validate_json(raw) if raw else None
+        rows.append(
+            {
+                "symbol": symbol,
+                "earnings": earnings,
+                "status": earnings.freshness(now) if earnings else "MISSING",
+                "exclusion": earnings.exclusion(symbol, now) if earnings else "earnings unknown",
+            }
+        )
+    return rows
+
+
 def _json_document(store: Store, kind: str, key: str) -> Any:
     value = store.document(kind, key)
     return json.loads(value) if value is not None else None
+
+
+def _ticket_position(
+    body: dict[str, Any],
+    entry: float,
+    quantity: int,
+    *,
+    shelf: float | None = None,
+    stop: float | None = None,
+) -> Position:
+    """The monitored long call a logged ticket fill creates, using the actual entry price."""
+    candidate = body["candidate"]
+    technical = stop if stop is not None else body.get("technical_stop")
+    target = shelf if shelf is not None else body.get("shelf")
+    return Position(
+        symbol=body["symbol"],
+        contract=candidate["contract"],
+        side="call",
+        strike=candidate["strike"],
+        expiry=candidate["expiry"],
+        quantity=quantity,
+        entry_cost=entry,
+        shelf=target,
+        rules=Rules(technical_stop=technical),
+    )
+
+
+def _projected_pct(store: Store, position_id: str) -> float | None:
+    """Model +5% bounce return the originating ticket projected at signal time."""
+    rows = store.rows("SELECT body FROM tickets WHERE position_id=?", (position_id,))
+    if not rows:
+        return None
+    body = json.loads(rows[0]["body"])
+    entry = body["candidate"]["indicative_entry"]
+    bounce = next(
+        (item for item in body.get("scenarios") or [] if item["label"] == "+5% bounce"), None
+    )
+    return round((bounce["premium"] / entry - 1) * 100, 4) if bounce and entry else None
 
 
 def create_app(
@@ -260,7 +361,7 @@ def create_app(
         store: Store = app.state.store
         positions = []
         for row in store.rows("SELECT * FROM positions WHERE closed=0 ORDER BY updated_at DESC"):
-            position = Position.model_validate_json(row["body"])
+            position = parse_position(row["body"])
             analysis = _json_document(store, "analysis", row["id"])
             if analysis and analysis.get("position_inputs") != position.analysis_identity:
                 analysis = {
@@ -277,9 +378,22 @@ def create_app(
                 }
             )
         watchlist = _json_document(store, "watchlist", "current")
+        watchlist = list(DEFAULT_WATCHLIST) if watchlist is None else watchlist
+        held = sorted({item["position"].symbol for item in positions})
+        stale = [
+            row
+            for row in _earnings_rows(store, sorted(set(watchlist) | set(held)), clock())
+            if row["status"] != "VALID"
+        ]
         return render(
             request,
             "dashboard.html",
+            earnings_attention=stale,
+            open_tickets=store.rows(
+                "SELECT id,symbol,expires_at FROM tickets WHERE status='ENTRY_READY' "
+                "AND expires_at>? ORDER BY created_at DESC",
+                (clock().isoformat(),),
+            ),
             positions=positions,
             provider="configured; capability verified"
             if capability_valid(store, config)
@@ -288,7 +402,7 @@ def create_app(
             else "not configured",
             polling=config.polling_enabled,
             notifications=config.notifications_enabled,
-            watchlist=list(DEFAULT_WATCHLIST) if watchlist is None else watchlist,
+            watchlist=watchlist,
         )
 
     @app.get("/positions/new")
@@ -309,7 +423,9 @@ def create_app(
         )
         if not rows:
             raise HTTPException(404, "Position not found")
-        position = Position.model_validate_json(rows[0]["body"])
+        position = parse_position(rows[0]["body"])
+        if not isinstance(position, Position):
+            raise HTTPException(404, "Multi-leg positions are closed and re-entered, not edited")
         return render(
             request,
             "position.html",
@@ -355,10 +471,169 @@ def create_app(
         )
         return RedirectResponse("/", status_code=303)
 
+    @app.get("/structures/new")
+    async def new_structure(request: Request, user: User) -> Response:
+        return render(request, "structure.html", values={})
+
+    @app.post("/structures")
+    async def save_structure(request: Request, user: User) -> Response:
+        form = await request.form()
+        try:
+            position = _structure(form)
+        except ValueError as error:
+            return render(
+                request,
+                "structure.html",
+                status=400,
+                values={key: _text(form, key) for key in form},
+                error=_validation_message(error),
+            )
+        key = app.state.store.save_position(position, clock())
+        return RedirectResponse(f"/positions/{key}", status_code=303)
+
+    @app.get("/positions/{position_id}")
+    async def position_detail(request: Request, position_id: str, user: User) -> Response:
+        store: Store = app.state.store
+        rows = store.rows("SELECT * FROM positions WHERE id=?", (position_id,))
+        if not rows:
+            raise HTTPException(404, "Position not found")
+        position = parse_position(rows[0]["body"])
+        trade = store.rows("SELECT body FROM trades WHERE position_id=?", (position_id,))
+        ticket = store.rows("SELECT id FROM tickets WHERE position_id=?", (position_id,))
+        return render(
+            request,
+            "position_detail.html",
+            position_id=position_id,
+            position=position,
+            closed=bool(rows[0]["closed"]),
+            analysis=_json_document(store, "analysis", position_id),
+            entry=None if isinstance(position, Position) else structure_entry_guide(position),
+            exit=exit_guide(position),
+            trade=json.loads(trade[0]["body"]) if trade else None,
+            ticket_id=ticket[0]["id"] if ticket else None,
+        )
+
     @app.post("/positions/{position_id}/close")
     async def close_position(request: Request, position_id: str, user: User) -> Response:
-        app.state.store.close_position(position_id, clock())
-        return RedirectResponse("/", status_code=303)
+        form = await request.form()
+        store: Store = app.state.store
+        exit_price = _optional_float(form, "exit_price")
+        trade = None
+        if exit_price is not None:
+            rows = store.rows("SELECT body FROM positions WHERE id=? AND closed=0", (position_id,))
+            if not rows:
+                raise ValueError("Position is missing or already closed")
+            position = parse_position(rows[0]["body"])
+            trade = realized(position, exit_price)
+            closed_at = _text(form, "closed_at")
+            trade["closed_at"] = (
+                datetime.fromisoformat(closed_at).isoformat() if closed_at else clock().isoformat()
+            )
+            trade["projected_pct"] = _projected_pct(store, position_id)
+        store.close_position(position_id, clock(), trade=trade)
+        return RedirectResponse("/journal" if trade else "/", status_code=303)
+
+    @app.get("/journal")
+    async def journal(request: Request, user: User) -> Response:
+        trades = [json.loads(row["body"]) for row in app.state.store.trades()]
+        return render(request, "journal.html", trades=trades, summary=summarize(trades))
+
+    @app.get("/tickets")
+    async def tickets(request: Request, user: User) -> Response:
+        store: Store = app.state.store
+        store.expire_tickets(clock())
+        return render(
+            request,
+            "tickets.html",
+            tickets=[{**dict(row), "body": json.loads(row["body"])} for row in store.tickets()],
+        )
+
+    @app.get("/tickets/{ticket_id}")
+    async def ticket_detail(request: Request, ticket_id: str, user: User) -> Response:
+        store: Store = app.state.store
+        store.expire_tickets(clock())
+        row = store.ticket(ticket_id)
+        if row is None:
+            raise HTTPException(404, "Ticket not found")
+        body = json.loads(row["body"])
+        return render(
+            request,
+            "ticket.html",
+            ticket=row,
+            body=body,
+            guide=entry_guide(body),
+            preview=exit_guide(_ticket_position(body, body["candidate"]["indicative_entry"], 1)),
+            actionable=row["status"] == "ENTRY_READY",
+        )
+
+    @app.post("/tickets/{ticket_id}/fill")
+    async def fill_ticket(request: Request, ticket_id: str, user: User) -> Response:
+        form = await request.form()
+        store: Store = app.state.store
+        row = store.ticket(ticket_id)
+        if row is None:
+            raise HTTPException(404, "Ticket not found")
+        body = json.loads(row["body"])
+        filled_at = _text(form, "filled_at")
+        when = datetime.fromisoformat(filled_at) if filled_at else clock()
+        if when.tzinfo is None or when > clock() + timedelta(minutes=5):
+            raise ValueError("Filled at needs a UTC offset and cannot be in the future")
+        position = _ticket_position(
+            body,
+            float(_text(form, "actual_entry_price")),
+            int(_text(form, "quantity")),
+            shelf=_optional_float(form, "shelf"),
+            stop=_optional_float(form, "technical_stop"),
+        )
+        key = store.fill_ticket(ticket_id, position, clock(), filled_at=when)
+        return RedirectResponse(f"/positions/{key}", status_code=303)
+
+    @app.post("/tickets/{ticket_id}/dismiss")
+    async def dismiss_ticket(request: Request, ticket_id: str, user: User) -> Response:
+        app.state.store.dismiss_ticket(ticket_id, clock())
+        return RedirectResponse("/tickets", status_code=303)
+
+    @app.get("/earnings")
+    async def earnings(request: Request, user: User) -> Response:
+        store: Store = app.state.store
+        watchlist = _json_document(store, "watchlist", "current")
+        watchlist = list(DEFAULT_WATCHLIST) if watchlist is None else watchlist
+        held = {
+            json.loads(row["body"])["symbol"]
+            for row in store.rows("SELECT body FROM positions WHERE closed=0")
+        }
+        return render(
+            request,
+            "earnings.html",
+            rows=_earnings_rows(store, sorted(set(watchlist) | held), clock()),
+        )
+
+    @app.post("/earnings/{symbol}")
+    async def stamp_earnings(request: Request, symbol: str, user: User) -> Response:
+        form = await request.form()
+        symbol = symbol.upper()
+        if re.fullmatch(SYMBOL_PATTERN, symbol) is None:
+            raise ValueError("Earnings metadata requires a standard symbol")
+        now = clock()
+        state = _text(form, "state")
+        when = _text(form, "date")
+        moment = (
+            datetime.fromisoformat(when if "T" in when else when + "T16:00:00-05:00")
+            if when
+            else None
+        )
+        earnings = Earnings.model_validate(
+            {
+                "state": state,
+                "source": _text(form, "source"),
+                "checked_at": now,
+                "valid_until": now + timedelta(days=7),
+                "event_at": moment if state == "event" else None,
+                "known_none_until": moment if state == "known_none" else None,
+            }
+        )
+        app.state.store.put_document("earnings", symbol, earnings.model_dump(mode="json"))
+        return RedirectResponse("/earnings", status_code=303)
 
     @app.get("/scanner")
     async def scanner(request: Request, user: User) -> Response:
@@ -391,6 +666,7 @@ def create_app(
             "settings.html",
             watchlist=list(DEFAULT_WATCHLIST) if watchlist is None else watchlist,
             strategy=strategy.model_dump(),
+            optional_strategy=OPTIONAL_STRATEGY,
             assumptions=assumptions,
             earnings=store.rows(
                 "SELECT key,body FROM documents WHERE kind='earnings' ORDER BY key"
@@ -414,7 +690,10 @@ def create_app(
     async def save_strategy(request: Request, user: User) -> Response:
         form = await request.form()
         strategy = Strategy.model_validate(
-            {name: _text(form, name) for name in Strategy.model_fields}
+            {
+                name: _text(form, name) or (None if name in OPTIONAL_STRATEGY else "")
+                for name in Strategy.model_fields
+            }
         )
         app.state.store.put_document("settings", "strategy", strategy.model_dump())
         return RedirectResponse("/settings", status_code=303)

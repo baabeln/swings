@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}{{ body.symbol }} ticket · Swings{% endblock %}
+{% block content %}
+{% set c = body.candidate %}{% set s = body.signals or {} %}
+<h1>{{ body.symbol }} {{ c.expiry }} {{ c.strike }} call <span class="badge">{{ ticket.status }}</span></h1>
+<p class="notice" role="status">Signal at {{ body.at | when }}; ticket expires {{ ticket.expires_at | when }}. Quotes were valid until {{ body.valid_until | when }}: re-check the live quote before entering.</p>
+<div class="sections">
+<section class="card">
+  <h2>Signal</h2>
+  <dl class="facts">
+    <dt>Spot at signal</dt><dd>{{ body.spot | money }}</dd>
+    <dt>Two-session drawdown</dt><dd>{{ body.drawdown | percent(fraction=true, signed=true) }} versus {{ body.reference_day }}</dd>
+    <dt>20-day SMA z-score</dt><dd>{{ s.zscore | fixed(2) }}</dd>
+    <dt>Volume-profile POC</dt><dd>{{ body.poc | money }}</dd>
+    <dt>Target shelf (HVN)</dt><dd>{{ body.shelf | money }}</dd>
+    <dt>OU half-life</dt><dd>{{ s.half_life | fixed(1) }} sessions</dd>
+    <dt>Technical stop</dt><dd>{{ body.technical_stop | money }} (3-session flush low × 0.99)</dd>
+    <dt>IV30 / RV20</dt><dd>{{ body.current_iv | percent(fraction=true) }} / {{ body.rv20 | percent(fraction=true) }}</dd>
+    <dt>IV 14d / 45d</dt><dd>{{ body.iv14 | percent(fraction=true) }} / {{ body.iv45 | percent(fraction=true) }}{% if body.backwardation %} (backwardated){% endif %}</dd>
+  </dl>
+</section>
+<section class="card">
+  <h2>Contract</h2>
+  <dl class="facts">
+    <dt>OCC</dt><dd>{{ c.contract }}</dd>
+    <dt>Bid / ask</dt><dd>{{ c.bid | money }} / {{ c.ask | money }}</dd>
+    <dt>Suggested limit</dt><dd>{{ c.indicative_entry | money }}</dd>
+    <dt>IV</dt><dd>{{ c.iv | percent(fraction=true) }}</dd>
+    {% if body.greeks %}<dt>Delta / gamma</dt><dd>{{ body.greeks.delta | fixed(3) }} / {{ body.greeks.gamma | fixed(4) }}</dd>
+    <dt>Theta / vega</dt><dd>{{ body.greeks.theta_per_day | money }}/day / {{ body.greeks.vega_per_point | money }}/pt</dd>{% endif %}
+  </dl>
+</section>
+</div>
+{% if body.scenarios %}
+<section>
+  <h2>Five-day scenarios</h2>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Ticket scenarios"><table>
+    <caption>Model projections at the suggested limit, IV down four points; not forecasts</caption>
+    <thead><tr><th scope="col">Scenario</th><th scope="col">Spot</th><th scope="col">Premium/share</th><th scope="col">Return</th></tr></thead>
+    <tbody>{% for item in body.scenarios %}<tr><th scope="row">{{ item.label }}</th><td>{{ item.spot | money }}</td><td>{{ item.premium | money }}</td><td>{{ (item.premium / c.indicative_entry - 1) | percent(fraction=true, signed=true) }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+</section>
+{% endif %}
+<section class="card">
+  <h2>{{ guide.title }}</h2>
+  <dl class="facts">{% for step in guide.steps %}<dt>{{ step.field }}</dt><dd><code>{{ step.value }}</code></dd>{% endfor %}</dl>
+  {% for note in guide.notes %}<p class="field-help">{{ note }}</p>{% endfor %}
+</section>
+<section class="card">
+  <h2>{{ preview.title }} (preview at the suggested limit)</h2>
+  <dl class="facts">{% for step in preview.steps %}<dt>{{ step.field }}</dt><dd>{{ step.value }}</dd>{% endfor %}</dl>
+  {% for note in preview.notes %}<p class="field-help">{{ note }}</p>{% endfor %}
+  <p class="field-help">After you log the fill, the exit plan is recalculated from your actual entry price.</p>
+</section>
+{% if actionable %}
+<form method="post" action="/tickets/{{ ticket.id }}/fill" class="card grid">
+  <h2>Log actual fill</h2>
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Actual entry price per share<input name="actual_entry_price" inputmode="decimal" required></label>
+  <label>Contracts filled<input name="quantity" inputmode="numeric" value="1" required></label>
+  <label>Filled at (ISO timestamp with UTC offset; blank means now)<input name="filled_at"></label>
+  <label>Shelf override<input name="shelf" inputmode="decimal" placeholder="{{ body.shelf or '' }}"></label>
+  <label>Technical stop override<input name="technical_stop" inputmode="decimal" placeholder="{{ body.technical_stop or '' }}"></label>
+  <button>Create monitored position</button>
+</form>
+<form method="post" action="/tickets/{{ ticket.id }}/dismiss"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Dismiss ticket</button></form>
+{% elif ticket.position_id %}<p><a href="/positions/{{ ticket.position_id }}">View the filled position</a></p>{% endif %}
+<h2>Filters</h2>
+<ul>{% for f in body.filters or [] %}<li><strong>{{ f.name }}</strong>: {{ f.status }}; {{ f.reason }}</li>{% endfor %}</ul>
+{% endblock %}

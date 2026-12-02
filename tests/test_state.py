@@ -61,7 +61,7 @@ def test_migration_restart_and_guard(tmp_path: Path) -> None:
     store.close()
     restarted = Store(path)
     assert restarted.document("watchlist", "current") == '["XYZ"]'
-    assert restarted.rows("PRAGMA user_version")[0][0] == 1
+    assert restarted.rows("PRAGMA user_version")[0][0] == 2
     restarted.close()
 
 
@@ -188,3 +188,37 @@ def test_retention_and_source_boundaries(tmp_path: Path) -> None:
     assert len(store.rows("SELECT * FROM captures")) == 1
     assert len(store.rows("SELECT * FROM iv_observations")) == 2
     store.close()
+
+
+def test_v1_database_migrates_with_preupgrade_snapshot(tmp_path: Path) -> None:
+    from swings.state import SCHEMA
+
+    path = tmp_path / "state.db"
+    position = Position(
+        symbol="SPY",
+        contract="SPY261230C00098000",
+        side="call",
+        strike=98,
+        expiry=date(2026, 12, 30),
+        quantity=1,
+        entry_cost=10,
+    )
+    with sqlite3.connect(path) as connection:
+        for statement in SCHEMA:
+            connection.execute(statement)
+        connection.execute(
+            "INSERT INTO positions(id,body,version,updated_at) VALUES('p1',?,1,'2026-11-30')",
+            (position.model_dump_json(),),
+        )
+        connection.execute("PRAGMA user_version=1")
+    connection.close()
+    store = Store(path)
+    assert store.rows("PRAGMA user_version")[0][0] == 2
+    assert store.rows("SELECT ticket_id FROM outbox") == [] and store.tickets() == []
+    assert Position.model_validate_json(store.rows("SELECT body FROM positions")[0][0]) == position
+    store.close()
+    (snapshot,) = tmp_path.glob("state.v1-*.db")
+    with sqlite3.connect(snapshot) as old:
+        assert old.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert not old.execute("SELECT 1 FROM sqlite_master WHERE name='tickets'").fetchall()
+    old.close()

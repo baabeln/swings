@@ -206,6 +206,12 @@ class Earnings(BaseModel):
             raise ValueError("Known-none earnings requires an explicit horizon")
         return self
 
+    def freshness(self, now: datetime) -> Literal["VALID", "EXPIRING SOON", "STALE"]:
+        """Knowledge-window status; expiring soon means under 48 hours of validity remain."""
+        if not self.checked_at <= now < self.valid_until:
+            return "STALE"
+        return "EXPIRING SOON" if self.valid_until - now < timedelta(hours=48) else "VALID"
+
     def exclusion(self, symbol: str, now: datetime) -> str | None:
         """Apply the next-seven-calendar-day rule and explicit saved override."""
         if self.override:

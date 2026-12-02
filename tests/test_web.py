@@ -623,3 +623,92 @@ def test_persistent_login_throttling(config: Config) -> None:
             "/login", data={"csrf": token, "password": "synthetic-test-password"}
         )
         assert response.status_code == 429 and "retry-after" in response.headers
+
+
+def test_ticket_fill_close_journal_earnings_and_structures(config: Config) -> None:
+    from swings.state import insert_ticket
+
+    now = datetime(2026, 11, 30, 18, tzinfo=UTC)
+    app = create_app(config, clock=lambda: now)
+    body = {
+        "structure": "long",
+        "symbol": "SPY",
+        "at": now.isoformat(),
+        "valid_until": now.isoformat(),
+        "spot": 100.0,
+        "drawdown": -0.08,
+        "reference_day": "2026-11-25",
+        "signals": {"zscore": -2.4, "half_life": 4.2},
+        "current_iv": 0.42,
+        "rv20": 0.28,
+        "iv14": 0.45,
+        "iv45": 0.40,
+        "backwardation": True,
+        "filters": [],
+        "greeks": {"delta": 0.62, "gamma": 0.04, "theta_per_day": -0.05, "vega_per_point": 0.12},
+        "shelf": 108.0,
+        "poc": 106.0,
+        "technical_stop": 93.5,
+        "candidate": {
+            "contract": "SPY261230C00098000",
+            "expiry": "2026-12-30",
+            "strike": 98.0,
+            "bid": 4.05,
+            "ask": 4.15,
+            "iv": 0.42,
+            "indicative_entry": 4.1,
+        },
+        "scenarios": [{"label": "+5% bounce", "spot": 105.0, "premium": 8.2}],
+    }
+    with TestClient(app, base_url="https://testserver") as client:
+        store = app.state.store
+        with store.transaction() as connection:
+            ticket = insert_ticket(connection, "SPY", body, now, now + timedelta(hours=3))
+        csrf = _login(client)
+        page = client.get(f"/tickets/{ticket}")
+        assert page.status_code == 200 and "Buy to Open" in page.text and "$4.10" in page.text
+        fill = {"actual_entry_price": "4.37", "quantity": "2", "filled_at": now.isoformat()}
+        assert client.post(f"/tickets/{ticket}/fill", data=fill).status_code == 403
+        response = client.post(
+            f"/tickets/{ticket}/fill", data=fill | {"csrf": csrf}, follow_redirects=False
+        )
+        assert response.status_code == 303
+        position_path = response.headers["location"]
+        detail = client.get(position_path)
+        assert "$0.52" in detail.text and "$93.50" in detail.text
+        repeat = client.post(f"/tickets/{ticket}/fill", data=fill | {"csrf": csrf})
+        assert repeat.status_code == 400 and len(store.rows("SELECT * FROM positions")) == 1
+        closed = client.post(
+            f"{position_path}/close",
+            data={"csrf": csrf, "exit_price": "5.46"},
+            follow_redirects=False,
+        )
+        assert closed.headers["location"] == "/journal"
+        trade = json.loads(store.trades()[0]["body"])
+        assert trade["dollars"] == pytest.approx(218) and trade["return_pct"] > 0
+        assert "Win rate" in client.get("/journal").text
+
+        stamp = {"csrf": csrf, "state": "known_none", "date": "2027-01-15", "source": "IR"}
+        assert client.post("/earnings/spy", data=stamp | {"csrf": "x"}).status_code == 403
+        assert client.post("/earnings/spy", data=stamp, follow_redirects=False).status_code == 303
+        assert "VALID" in client.get("/earnings").text
+
+        spread = {
+            "csrf": csrf,
+            "structure": "vertical",
+            "symbol": "SPY",
+            "expiry": "2026-12-30",
+            "side": "put",
+            "long_strike": "90",
+            "short_strike": "95",
+            "quantity": "1",
+            "net_premium": "6",
+        }
+        assert client.post("/structures", data=spread).status_code == 400
+        saved = client.post(
+            "/structures", data=spread | {"net_premium": "1.8"}, follow_redirects=False
+        )
+        assert saved.status_code == 303
+        detail = client.get(saved.headers["location"]).text
+        assert "Net Credit" in detail and "Buy to Close" in detail
+        assert client.get("/").status_code == 200

@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Add spread or covered call · Swings{% endblock %}
+{% block content %}
+<h1>Add a vertical spread or covered call</h1>
+{% if error %}<div class="notice form-error" role="alert"><strong>Not saved.</strong> {{ error }}</div>{% endif %}
+<p>Bull call spreads are debit spreads; bull put spreads are credit spreads. The long strike is always below the short strike. Prices are per share.</p>
+<form method="post" action="/structures" class="card grid">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Structure<select name="structure"><option value="vertical" {% if values.structure == "vertical" %}selected{% endif %}>Vertical spread</option><option value="covered_call" {% if values.structure == "covered_call" %}selected{% endif %}>Covered call</option></select></label>
+  <label>Symbol<input name="symbol" maxlength="6" value="{{ values.symbol }}" required></label>
+  <label>Expiry (YYYY-MM-DD)<input name="expiry" type="date" value="{{ values.expiry }}" required></label>
+  <fieldset><legend>Vertical spread</legend>
+    <label>Side<select name="side"><option value="call">Call (bull call debit)</option><option value="put" {% if values.side == "put" %}selected{% endif %}>Put (bull put credit)</option></select></label>
+    <label>Long strike<input name="long_strike" inputmode="decimal" value="{{ values.long_strike }}"></label>
+    <label>Short strike<input name="short_strike" inputmode="decimal" value="{{ values.short_strike }}"></label>
+    <label>Spreads<input name="quantity" inputmode="numeric" value="{{ values.quantity }}"></label>
+    <label>Net premium (debit paid or credit received)<input name="net_premium" inputmode="decimal" value="{{ values.net_premium }}"></label>
+  </fieldset>
+  <fieldset><legend>Covered call (uses the short strike above)</legend>
+    <label>Contracts written<input name="contracts" inputmode="numeric" value="{{ values.contracts }}"></label>
+    <label>Shares held<input name="shares_held" inputmode="numeric" value="{{ values.shares_held }}"></label>
+    <label>Share cost basis<input name="share_cost_basis" inputmode="decimal" value="{{ values.share_cost_basis }}"></label>
+    <label>Credit received<input name="credit_received" inputmode="decimal" value="{{ values.credit_received }}"></label>
+  </fieldset>
+  <label>Shelf (optional)<input name="shelf" inputmode="decimal" value="{{ values.shelf }}"></label>
+  <label>Underlying technical stop (optional)<input name="technical_stop" inputmode="decimal" value="{{ values.technical_stop }}"></label>
+  <label>DTE reminder days<input name="dte_days" inputmode="numeric" value="{{ values.dte_days or 14 }}"></label>
+  <button>Save and monitor</button>
+</form>
+{% endblock %}

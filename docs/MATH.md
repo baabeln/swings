@@ -28,9 +28,13 @@ estimate*, not an executable price, forecast, or order instruction.
 15. [Scanner: volume shelves](#15-scanner-volume-shelves)
 16. [Scanner: candidate selection and ranking](#16-scanner-candidate-selection-and-ranking)
 17. [Alert state machine with hysteresis](#17-alert-state-machine-with-hysteresis)
-18. [Verification evidence](#18-verification-evidence)
-19. [Model limitations](#19-model-limitations)
-20. [References](#20-references)
+18. [Mean-reversion signals](#18-mean-reversion-signals)
+19. [Entry tickets](#19-entry-tickets)
+20. [Vertical spreads and covered calls](#20-vertical-spreads-and-covered-calls)
+21. [Trade journal](#21-trade-journal)
+22. [Verification evidence](#22-verification-evidence)
+23. [Model limitations](#23-model-limitations)
+24. [References](#24-references)
 
 ## 1. Notation and units
 
@@ -739,7 +743,151 @@ once, labelled "current condition" instead of "crossing". Events expire after
 $30$ minutes ($24$ hours for DTE reminders), so stale prices are never
 delivered late.
 
-## 18. Verification evidence
+## 18. Mean-reversion signals
+
+**Code:** `signals.py` (pure functions), combined by `scanner.mean_reversion` and
+`scanner.screen`.
+
+Every function returns a value *or* an explicit reason; a missing input never
+becomes zero.
+
+**Daily volatility.** With completed closes $C_0,\dots,C_n$ and log returns
+$r_j=\ln(C_j/C_{j-1})$, $\sigma_d$ is the sample standard deviation of the last
+20 returns (`daily_volatility`).
+
+**SMA z-score.** The dimensionless stretch below the 20-session mean, in daily
+sigmas (`sma_zscore`):
+
+$$Z=\frac{S-\mathrm{SMA}_{20}}{\sigma_d\,S}.$$
+
+**Volatility-scaled washout.** Two sessions of independent returns have standard
+deviation $\sqrt2\,\sigma_d$, so the alternative threshold is
+(`sigma_washout_threshold`)
+
+$$R_{2d}\le -m\sqrt2\,\sigma_d,\qquad m=\texttt{Strategy.washout\_sigma}=1.5.$$
+
+The washout filter (Section 11) passes on *either* the fixed
+$R_{2d}\le\texttt{Strategy.washout}$ or this scaled threshold. Setting
+`washout_sigma` to none disables the alternative; a disabled or unavailable
+alternative never passes on its own.
+
+**Ornstein–Uhlenbeck half-life.** Let $x_t=C_t-\mathrm{SMA}_{20}(t)$. Over the
+latest 60 deviations, fit $\Delta x_t=-\kappa\,x_{t-1}+\varepsilon_t$ by least squares
+through the origin:
+
+$$\hat\kappa=-\frac{\sum x_{t-1}\Delta x_t}{\sum x_{t-1}^2},\qquad
+t_{1/2}=\frac{\ln 2}{\hat\kappa}\ \text{sessions}.$$
+
+$\hat\kappa\le0$ (no reversion) is reported as unavailable. The half-life is
+informational: it is shown with a flag $t_{1/2}\le\texttt{max\_half\_life}=8$ but
+does not gate eligibility.
+
+**Volume profile.** Over the last 60 sessions, typical price
+$\tilde P_j=(H_j+L_j+C_j)/3$ is histogrammed into 35 equal-width bins weighted
+by volume (`volume_profile`). The point of control (POC) is the heaviest bin's
+center. The high-volume node (HVN) target is the *nearest* bin center
+$c_k\ge1.05\,S$ that is a local peak with at least mean weight. This differs from
+the 8–15% scenario shelves of Section 15 and is likewise approximate.
+
+**Flush low and technical stop.** `flush_low` is the lowest low of the last three
+completed sessions, and the suggested underlying invalidation is
+$\mathrm{round}(0.99\cdot\text{flush low},2)$.
+
+**IV dislocation.** $\mathrm{IV}_{30}-\mathrm{RV}_{20}$ using the comparable 30-day
+ATM IV (Section 12) and 20-session realized volatility (Section 14). The IV
+filter passes on the custom rank (Section 13) *or* on
+$\mathrm{IV}_{30}-\mathrm{RV}_{20}\ge\texttt{Strategy.iv\_premium}=0.10$, so it
+can pass before six-month rank coverage has warmed up.
+
+**Term structure.** `tenor_iv` picks, for the expiry nearest a target tenor
+(14 and 45 calendar days, within half the tenor), the IV of the strike nearest
+spot. Backwardation means $\mathrm{IV}_{14}>\mathrm{IV}_{45}$. It is displayed
+only as a boost indicator; it is not a filter.
+
+## 19. Entry tickets
+
+**Code:** `work.MarketWork.create_ticket`, `state.insert_ticket`,
+`monitor.enqueue_ticket`.
+
+A scan whose filters all pass with at least one candidate persists one
+`ENTRY_READY` ticket. The ticket is a frozen snapshot of spot, drawdown,
+signals, POC/HVN shelf, technical stop, top candidate and alternatives,
+IV/RV/term structure, local Greeks and the three Section 9 scenarios, with the
+shelf at the HVN. The ticket and its single `entry_ready` outbox alert are
+written in one transaction. No ticket is created while the symbol is held or
+already has an unexpired ticket. Tickets expire at that day's option close,
+and an expired, filled or dismissed ticket's alert is cancelled before sending.
+
+Logging a fill atomically creates the monitored position at the *actual* entry
+price and marks the ticket `FILLED`. Every exit level is recomputed from that
+price, never from the signal midpoint.
+
+## 20. Vertical spreads and covered calls
+
+**Code:** `models.VerticalSpread`, `models.CoveredCall`, `pricing.spread_greeks`,
+`pricing.spread_scenarios`, `pricing.credit_levels`, `monitor._price_rules`.
+
+Only bullish verticals are modelled, with long strike $K_L$ below short
+strike $K_S$ and width $W=K_S-K_L$:
+
+* **Bull call debit spread:** pay $D$ with $0<D<W$. Max profit $W-D$, max loss
+  $D$ per share.
+* **Bull put credit spread:** collect $C$ with $0<C<W$. Max profit $C$, max loss
+  $W-C$ per share.
+
+**Net Greeks** are long minus short, per share:
+$\Delta=\Delta_L-\Delta_S$, and likewise for $\Gamma$, $\Theta$ and $\nu$. For
+a bull put spread, the short put is nearer the money, so $\Delta>0$, $\Theta>0$
+and $\nu<0$ (tested). For a covered call, the shares contribute $\Delta=1$ per
+share, so the net is $1-\Delta_{\text{call}}$.
+
+**Scenarios** reprice both legs with the Section 9 model, each at its own IV, and
+report the net value $V_L-V_S$.
+
+**Executable values** never use midpoints. Both legs must pass the Section 10
+gates:
+
+* **Debit spread value to sell:** $\text{bid}_L-\text{ask}_S$. The premium
+  targets and stop of Section 8 apply to this value.
+* **Credit spread debit to close:** $X=\text{ask}_S-\text{bid}_L$.
+* **Covered call debit to close:** $X=\text{ask}_{\text{call}}$.
+
+**Credit rules** (`credit_levels`) for a credit $C$:
+
+* `profit_first` fires when $X\le0.50\,C$.
+* `profit_second` fires when $X\le0.25\,C$.
+* The loss review fires when $X\ge(1+\ell)\,C$, with $\ell=1$ by default.
+
+Profit alerts re-arm only after $X$ rises above the level plus
+$C\cdot\text{hysteresis}$. For a covered call, `roll` also fires when
+$S\ge0.99\,K_S$ and re-arms below that level times $(1-\text{hysteresis})$.
+The DTE reminder and underlying technical stop apply to every structure.
+
+## 21. Trade journal
+
+**Code:** `journal.realized`, `journal.summarize`.
+
+For a logged exit price $E$ against basis $B$, $n$ contracts and multiplier
+$m=100$:
+
+* **Debit** (long option or debit spread): per-share P/L is $E-B$.
+* **Credit** (credit spread or covered call): per-share P/L is $B-E$.
+
+Dollars are $\text{per-share P/L}\cdot n\cdot m$, and the return is
+$\text{per-share P/L}/B$.
+
+The summary reports:
+
+* win rate, counting returns $>0$ as wins;
+* mean winner and mean loser;
+* expectancy, the mean return per trade;
+* total dollars;
+* for ticket-originated trades, the mean model +5% bounce projection, for
+  comparison.
+
+An empty journal reports *unavailable* rather than zeros.
+
+## 22. Verification evidence
 
 These checks were run against the actual functions with
 $S=500$, $K=480$, $T=45/365$, $\sigma=0.32$, $r=0.042$, $q=0$.
@@ -758,10 +906,10 @@ $S=500$, $K=480$, $T=45/365$, $\sigma=0.32$, $r=0.042$, $q=0$.
 | 20-day realized volatility: code vs direct NumPy | identical |
 | Alert levels for $c_0=30.78$ | $35.397,\ 38.475,\ 24.624$ |
 
-Unit tests in `tests/test_pricing.py` and `tests/test_scanner.py` cover these
-functions, including degenerate and rejected inputs.
+Unit tests in `tests/test_pricing.py`, `tests/test_scanner.py`,
+`tests/test_signals.py` and `tests/test_structures.py` cover these functions, including degenerate and rejected inputs.
 
-## 19. Model limitations
+## 23. Model limitations
 
 * **Constant volatility.** Real IV varies by strike (skew) and by expiry. Swings
   uses each option's own IV, so the model fits that option's price, but its
@@ -777,7 +925,7 @@ functions, including degenerate and rejected inputs.
 * **No fitted edge.** Strategy thresholds are conventions, not optimized or
   backtested parameters (Section 2).
 
-## 20. References
+## 24. References
 
 * Black, F. and Scholes, M. (1973). "The Pricing of Options and Corporate
   Liabilities." *Journal of Political Economy* 81(3), 637–654.

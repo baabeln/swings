@@ -8,7 +8,7 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 
-from swings.calendar import NEW_YORK, CalendarUnavailable, Exchange
+from swings.calendar import NEW_YORK, CalendarUnavailable, Exchange, capability_valid
 from swings.config import Config
 from swings.market import MarketError
 from swings.monitor import evaluate_position, expire_events
@@ -115,6 +115,13 @@ class Runtime:
         if session is None:
             return {}
         jobs: dict[str, str] = {}
+        watchlist = sorted(set(self.work.watchlist()))
+        if (
+            watchlist
+            and session.opens + timedelta(minutes=15) <= now < session.scan_at
+            and capability_valid(self.store, self.config)
+        ):
+            jobs.update(("open-scan:" + symbol, day.isoformat()) for symbol in watchlist)
         if session.scan_at <= now < session.closes:
             jobs.update(("scan:" + symbol, day.isoformat()) for symbol in sorted(symbols))
         closes = [session.closes]
@@ -148,6 +155,7 @@ class Runtime:
         self._heartbeat = self.monotonic()
         if self._heartbeat - self._last_local >= 5:
             expire_events(self.store, now)
+            self.store.expire_tickets(now)
             if self.config.polling_enabled:
                 for row in self.store.rows("SELECT id FROM positions WHERE closed=0"):
                     evaluate_position(
@@ -221,6 +229,8 @@ class Runtime:
             async with asyncio.timeout(120):
                 if job.startswith("scan:"):
                     await self.work.scan_symbol(job.removeprefix("scan:"), now, daily=True)
+                elif job.startswith("open-scan:"):
+                    await self.work.scan_symbol(job.removeprefix("open-scan:"), now, daily=False)
                 else:
                     await self.work.poll_positions(now)
                     if job == "manual":
@@ -234,8 +244,8 @@ class Runtime:
         except MarketError as error:
             status, reason = "failed", error.code
             logger.warning("Market job failed; code=%s", error.code)
-            if job.startswith("scan:"):
-                self._scan_failed(job.removeprefix("scan:"), error.code)
+            if job.startswith(("scan:", "open-scan:")):
+                self._scan_failed(job.split(":", 1)[1], error.code)
             self._mark_unscanned(unscanned, f"refresh stopped: {error.code}")
         except asyncio.CancelledError:
             status, reason = "failed", "interrupted shutdown; current work may retry after restart"

@@ -7,7 +7,8 @@
 </form>
 <form method="post" action="/settings/strategy" class="card grid">
   <h2>Strategy thresholds</h2><input type="hidden" name="csrf" value="{{ csrf }}">
-  {% for name, value in strategy.items() %}<label>{{ name|replace('_',' ') }}<input name="{{ name }}" type="number" step="any" value="{{ value }}" required></label>{% endfor %}
+  <p>Washout passes on the fixed two-session threshold or a washout of at least washout sigma &times; &radic;2 daily 20-session sigmas. IV passes on rank or IV30 &minus; RV20 &ge; iv premium. Leave washout sigma or iv premium blank to disable that alternative.</p>
+  {% for name, value in strategy.items() %}<label>{{ name|replace('_',' ') }}<input name="{{ name }}" type="number" step="any" value="{{ '' if value is none else value }}"{% if name not in optional_strategy %} required{% endif %}></label>{% endfor %}
   <button>Save thresholds</button>
 </form>
 <form method="post" action="/settings/assumptions" class="card grid">

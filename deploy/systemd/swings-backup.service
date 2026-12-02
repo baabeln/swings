@@ -1,0 +1,17 @@
+# Daily consistent SQLite snapshot of the running Swings container.
+# Install: sudo cp deploy/systemd/swings-backup.* /etc/systemd/system/ &&
+#          sudo systemctl daemon-reload && sudo systemctl enable --now swings-backup.timer
+# The snapshot lands in /srv/swings/data/snapshots (the container's /data/snapshots)
+# and is then copied to /srv/backups. `swings backup` refuses to overwrite, so a
+# second run on the same UTC day fails visibly instead of replacing evidence.
+[Unit]
+Description=Swings consistent SQLite snapshot
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -ec 'day=$(date -u +%%F); \
+  docker exec swings swings backup --database /data/swings.db \
+    --output /data/snapshots/swings-$day.db; \
+  install -D -m 0600 /srv/swings/data/snapshots/swings-$day.db /srv/backups/swings-$day.db'

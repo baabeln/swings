@@ -1,0 +1,17 @@
+# Caddy site for Swings on platform-net, with Authentik forward auth in front of the
+# app's own Argon2id login (defense in depth, not a replacement).
+# /healthz bypasses SSO so the health checker can reach it.
+swings.abelnhome.com {
+	@health path /healthz
+	handle @health {
+		reverse_proxy swings:8080
+	}
+	handle {
+		forward_auth authentik-server:9000 {
+			uri /outpost.goauthentik.io/auth/caddy
+			copy_headers X-Authentik-Username X-Authentik-Groups X-Authentik-Email
+			trusted_proxies private_ranges
+		}
+		reverse_proxy swings:8080
+	}
+}

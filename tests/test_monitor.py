@@ -386,3 +386,78 @@ async def test_manual_refresh_isolates_symbol_failures_and_explains_unreached(
     assert json.loads(store.document("scan", "SPY"))["at"] == "older"
     await runtime.close()
     store.close()
+
+
+async def test_open_scan_jobs_need_capability_and_create_one_ticket_with_alert(
+    config: Config, quote_pair
+) -> None:
+    from fastapi.encoders import jsonable_encoder
+
+    from swings.calendar import Assumptions
+    from swings.models import Strategy
+    from swings.scanner import candidate_calls
+
+    now = datetime(2026, 11, 30, 15, tzinfo=UTC)
+    enabled = replace(config, polling_enabled=True, tradier_key="synthetic-token")
+    store = Store(config.data_dir / "monitor.db")
+    store.put_document("watchlist", "current", ["SPY"])
+    stub = _StubWork(store, fail="AMD")
+    stub.watchlist = lambda: ["SPY", "AMD"]  # type: ignore[method-assign]
+    runtime = Runtime(enabled, store, stub, Exchange(), clock=lambda: now)  # type: ignore[arg-type]
+    assert not any(job.startswith("open-scan:") for job in runtime.expected_jobs(now))
+    underlying, option = quote_pair(now=now)
+    store.put_document(
+        "capability",
+        "current",
+        Capability(
+            verified=True,
+            checked_at=now,
+            environment="production",
+            rights_confirmed=True,
+            configuration_identity=configuration_identity(enabled),
+            underlying_symbol="SPY",
+            option_symbol=option.symbol,
+            underlying_times=[],
+            option_times=[],
+            greek_time=None,
+            reason=None,
+        ).model_dump(mode="json"),
+    )
+    jobs = runtime.expected_jobs(now)
+    assert {"open-scan:SPY", "open-scan:AMD"} <= set(jobs)
+    assert not any(job.startswith("scan:") for job in jobs)
+    assert not any(
+        job.startswith("open-scan:")
+        for job in runtime.expected_jobs(datetime(2026, 11, 30, 14, 35, tzinfo=UTC))
+    )
+    for _ in range(4):
+        await runtime.step(now)
+        await runtime.wait_market()
+    assert "SPY" in stub.scanned
+    statuses = {row["job"]: row["status"] for row in store.rows("SELECT job,status FROM jobs")}
+    assert statuses["open-scan:SPY"] == "complete" and statuses["open-scan:AMD"] == "failed"
+    await runtime.close()
+
+    provider = Tradier(enabled, store, clock=lambda: now)
+    work = MarketWork(enabled, store, provider, Exchange())
+    candidates, rejected = candidate_calls(
+        underlying, [option], now, Assumptions(checked_at=now), Strategy(), Exchange()
+    )
+    assert candidates, rejected
+    scan = jsonable_encoder(
+        {
+            "spot": 100.0,
+            "drawdown": -0.08,
+            "signals": {"hvn": 108.0, "poc": 106.0, "technical_stop": 93.5},
+            "candidates": [candidates[0]],
+        }
+    )
+    ticket = work.create_ticket("SPY", scan, now)
+    assert ticket is not None and work.create_ticket("SPY", scan, now) is None
+    body = json.loads(store.ticket(ticket)["body"])
+    assert body["shelf"] == 108.0 and body["greeks"]["delta"] > 0 and len(body["scenarios"]) == 3
+    events = store.rows("SELECT * FROM outbox WHERE ticket_id=?", (ticket,))
+    assert len(events) == 1 and events[0]["rule"] == "entry_ready"
+    assert events[0]["expires_at"] == store.ticket(ticket)["expires_at"]
+    await provider.close()
+    store.close()

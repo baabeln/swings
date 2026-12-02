@@ -1,0 +1,46 @@
+# Single-host Swings deployment for a reverse-proxied homelab (Caddy + Authentik).
+# The CI-pinned NAS deployment lives in the homelab repository and stays authoritative
+# there; this file is for hosts that build from this checkout.
+#
+#   sudo install -d -o 1000 -g 1000 -m 0700 /srv/swings/data /srv/swings/data/snapshots
+#   docker network create platform-net   # once, if the proxy has not created it
+#   cp deploy/swings.env.example /srv/swings/swings.env && $EDITOR /srv/swings/swings.env
+#   docker compose up -d --build
+#
+# Port 8080 is reachable only on platform-net; the proxy terminates TLS and SSO
+# (see deploy/Caddyfile.example). Keep workers at 1: SQLite has one writer.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-file: "5"
+    max-size: 10m
+
+services:
+  swings:
+    build: .
+    image: swings:local
+    container_name: swings
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    expose:
+      - "8080"
+    env_file:
+      - path: ${SWINGS_ENV_FILE:-/srv/swings/swings.env}
+        required: true
+    environment:
+      PORT: "8080"
+      SWINGS_DATA_DIR: /data
+    volumes:
+      - ${SWINGS_DATA_PATH:-/srv/swings/data}:/data
+    networks: [platform-net]
+    logging: *logging
+
+networks:
+  platform-net:
+    external: true

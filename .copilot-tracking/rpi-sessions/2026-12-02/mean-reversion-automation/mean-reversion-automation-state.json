@@ -1,0 +1,117 @@
+{
+  "task_id": "mean-reversion-automation",
+  "task_slug": "mean-reversion-automation",
+  "session_name": "Mean-reversion automation",
+  "parent_task": null,
+  "child_tasks": [],
+  "mode": "automatic",
+  "active_phase": "Follow-up",
+  "status": "completed",
+  "session_status": "stopped",
+  "artifact_paths": {
+    "research": ".copilot-tracking/research/2026-12-02/mean-reversion-automation-research.md",
+    "plan": ".copilot-tracking/plans/2026-12-02/mean-reversion-automation-plan.md",
+    "critique": ".copilot-tracking/reviews/plans/2026-12-02/mean-reversion-automation-plan-critique.md",
+    "changes": ".copilot-tracking/changes/2026-12-02/mean-reversion-automation-changes.md",
+    "review": ".copilot-tracking/reviews/2026-12-02/mean-reversion-automation-review.md"
+  },
+  "documents": {
+    "research": [
+      ".copilot-tracking/research/2026-12-02/mean-reversion-automation-research.md"
+    ],
+    "plan": [
+      ".copilot-tracking/plans/2026-12-02/mean-reversion-automation-plan.md"
+    ],
+    "critique": [
+      ".copilot-tracking/reviews/plans/2026-12-02/mean-reversion-automation-plan-critique.md"
+    ],
+    "changes": [
+      ".copilot-tracking/changes/2026-12-02/mean-reversion-automation-changes.md"
+    ],
+    "review": [
+      ".copilot-tracking/reviews/2026-12-02/mean-reversion-automation-review.md"
+    ]
+  },
+  "confirmed_decisions": [
+    {
+      "decision": "Automatic session scope",
+      "status": "current",
+      "evidence": "User request 2026-12-02: use the Swings Repository Enhancement Plan (4 workstreams: signals/scanner tickets, multi-leg spreads & covered calls, guided ticket UI/fill/close/earnings, runtime scheduler & deployment) to enhance the current implementation. Write boundary: repository src/tests/docs/deploy files. Exclusions: live deployment, brokerage order placement, Postgres migration."
+    },
+    {
+      "decision": "Automatic progression boundary",
+      "status": "through-review",
+      "evidence": "Autopilot mode active 2026-12-02"
+    },
+    {
+      "decision": "Research decision participation",
+      "status": "agent-owned",
+      "evidence": "Autopilot default"
+    },
+    {
+      "decision": "Planning decision participation",
+      "status": "agent-owned",
+      "evidence": "Autopilot default"
+    },
+    {
+      "decision": "Review decision participation",
+      "status": "agent-owned",
+      "evidence": "Autopilot default"
+    },
+    {
+      "decision": "Follow-up decision participation",
+      "status": "agent-owned",
+      "evidence": "Autopilot default"
+    },
+    {
+      "decision": "Subagent use",
+      "status": "auto",
+      "evidence": "Default"
+    },
+    {
+      "decision": "Planning critique",
+      "status": "standard",
+      "evidence": "First-task default"
+    },
+    {
+      "decision": "Review step",
+      "status": "run",
+      "evidence": "First-task default"
+    },
+    {
+      "decision": "Canvas",
+      "status": "current",
+      "evidence": "instance rpi-mean-reversion-automation, handle DNAH, extensionId plugin:hve-core:rpi-workflow"
+    },
+    {
+      "decision": "Research disposition",
+      "status": "executed",
+      "evidence": "Planning Readiness: Ready; research artifact D1-D8"
+    }
+  ],
+  "blockers": [],
+  "next_action": {
+    "phase": "Follow-up",
+    "action": "None required; optional follow-ups listed"
+  },
+  "prioritized_follow_ups": [
+    {
+      "rank": 1,
+      "task": "Automated earnings ingestion",
+      "rationale": "optional/out-of-scope",
+      "evidence": ".copilot-tracking/reviews/2026-12-02/mean-reversion-automation-review.md"
+    },
+    {
+      "rank": 2,
+      "task": "Scanner spread candidates",
+      "rationale": "optional improvement",
+      "evidence": ".copilot-tracking/reviews/2026-12-02/mean-reversion-automation-review.md"
+    },
+    {
+      "rank": 3,
+      "task": "Operator staging acceptance",
+      "rationale": "operator-owned",
+      "evidence": ".copilot-tracking/reviews/2026-12-02/mean-reversion-automation-review.md"
+    }
+  ]
+}

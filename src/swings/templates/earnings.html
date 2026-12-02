@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Earnings freshness · Swings{% endblock %}
+{% block content %}
+<h1>Earnings freshness</h1>
+<p>Knowledge is valid for at most seven days. STALE or MISSING knowledge blocks scanner eligibility; EXPIRING SOON has under 48 hours left. A stamp records today's check for seven days.</p>
+{% for row in rows %}
+<form method="post" action="/earnings/{{ row.symbol }}" class="card grid">
+  <h2>{{ row.symbol }} <span class="badge">{{ row.status }}</span></h2>
+  <p class="field-help">{% if row.earnings %}{{ row.earnings.state }} from {{ row.earnings.source }}, valid until {{ row.earnings.valid_until | when }}.{% endif %} {{ row.exclusion or "Not excluded." }}</p>
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>State<select name="state"><option value="known_none">Known none through date</option><option value="event">Event on date</option><option value="not_applicable">ETF not applicable</option></select></label>
+  <label>Date (YYYY-MM-DD; 4 PM ET is assumed)<input name="date" type="date"></label>
+  <label>Source URL or note<input name="source" maxlength="200" required></label>
+  <button>Stamp {{ row.symbol }}</button>
+</form>
+{% endfor %}
+{% endblock %}

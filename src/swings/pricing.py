@@ -218,3 +218,80 @@ def position_levels(
     if entry_cost <= 0 or first <= 0 or second <= 0 or not 0 < loss < 1:
         raise ValueError("Cost/profit fractions must be positive and loss fraction between 0 and 1")
     return entry_cost * (1 + first), entry_cost * (1 + second), entry_cost * (1 - loss)
+
+
+def spread_greeks(long: Greeks, short: Greeks) -> Greeks:
+    """Net per-share Greeks of one long leg minus one short leg."""
+    return Greeks(
+        delta=long.delta - short.delta,
+        gamma=long.gamma - short.gamma,
+        theta_per_day=long.theta_per_day - short.theta_per_day,
+        vega_per_point=long.vega_per_point - short.vega_per_point,
+    )
+
+
+def spread_scenarios(
+    side: Side,
+    spot: float,
+    long_strike: float,
+    short_strike: float,
+    long_volatility: float,
+    short_volatility: float,
+    now: datetime,
+    expiry: datetime,
+    *,
+    rate: float = 0.042,
+    dividend: float = 0,
+    trading_sessions: bool = False,
+    shelf: float | None = None,
+) -> list[Scenario]:
+    """Project net long-minus-short spread value with each leg's IV down four points."""
+    long = scenarios(
+        side,
+        spot,
+        long_strike,
+        long_volatility,
+        now,
+        expiry,
+        rate=rate,
+        dividend=dividend,
+        trading_sessions=trading_sessions,
+        shelf=shelf,
+    )
+    short = scenarios(
+        side,
+        spot,
+        short_strike,
+        short_volatility,
+        now,
+        expiry,
+        rate=rate,
+        dividend=dividend,
+        trading_sessions=trading_sessions,
+        shelf=shelf,
+    )
+    return [
+        Scenario(
+            first.label,
+            first.at,
+            first.horizon,
+            first.spot,
+            first.current_iv,
+            first.projected_iv,
+            first.floor,
+            first.floor_binding or second.floor_binding,
+            first.premium - second.premium,
+        )
+        for first, second in zip(long, short, strict=True)
+    ]
+
+
+def credit_levels(
+    credit: float, *, first: float = 0.50, second: float = 0.25, loss: float = 1.0
+) -> tuple[float, float, float]:
+    """Debit-to-close thresholds for a short-premium position from its entered credit."""
+    if not all(math.isfinite(value) for value in (credit, first, second, loss)):
+        raise ValueError("Credit and rule fractions must be finite")
+    if credit <= 0 or not 0 < second < first < 1 or loss <= 0:
+        raise ValueError("Credit must be positive with 0 < second < first < 1 and positive loss")
+    return credit * first, credit * second, credit * (1 + loss)

@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Entry tickets · Swings{% endblock %}
+{% block content %}
+<h1>Entry tickets</h1>
+<p>ENTRY_READY tickets come from completed scans. They are research snapshots, not orders, and expire at that day's option close.</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Entry tickets"><table>
+  <caption>Newest first</caption>
+  <thead><tr><th scope="col">Symbol</th><th scope="col">Status</th><th scope="col">Contract</th><th scope="col">Signal midpoint</th><th scope="col">Created</th><th scope="col">Expires</th></tr></thead>
+  <tbody>{% for t in tickets %}<tr><th scope="row"><a href="/tickets/{{ t.id }}">{{ t.symbol }}</a></th><td>{{ t.status }}</td><td>{{ t.body.candidate.contract }}</td><td>{{ t.body.candidate.indicative_entry | money }}</td><td>{{ t.created_at | when }}</td><td>{{ t.expires_at | when }}</td></tr>
+  {% else %}<tr><td colspan="6">No tickets yet. Eligible scans create them automatically.</td></tr>{% endfor %}</tbody>
+</table></div>
+{% endblock %}

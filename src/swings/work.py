@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import asdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from fastapi.encoders import jsonable_encoder
@@ -21,9 +21,26 @@ from swings.calendar import (
 )
 from swings.config import Config
 from swings.market import MarketError, Quote, Tradier
-from swings.models import DEFAULT_WATCHLIST, Position, Strategy
-from swings.monitor import evaluate_position
-from swings.pricing import MODEL, greeks, implied_volatility, scenarios, years_remaining
+from swings.models import (
+    DEFAULT_WATCHLIST,
+    AnyPosition,
+    CoveredCall,
+    Position,
+    Strategy,
+    VerticalSpread,
+    parse_position,
+)
+from swings.monitor import enqueue_ticket, evaluate_position
+from swings.pricing import (
+    MODEL,
+    Greeks,
+    greeks,
+    implied_volatility,
+    scenarios,
+    spread_greeks,
+    spread_scenarios,
+    years_remaining,
+)
 from swings.scanner import (
     IV_METHOD,
     IVObservation,
@@ -36,7 +53,8 @@ from swings.scanner import (
     screen,
     volume_shelves,
 )
-from swings.state import Store
+from swings.signals import TermPoint, backwardation, tenor_iv
+from swings.state import Store, insert_ticket
 
 
 class MarketWork:
@@ -104,7 +122,7 @@ class MarketWork:
             result.update(eligible=False, reason=explanation)
         return result
 
-    def unavailable(self, key: str, position: Position, now: datetime, reason: str) -> None:
+    def unavailable(self, key: str, position: AnyPosition, now: datetime, reason: str) -> None:
         """Keep previous dated observations visible without mislabeling them as refreshed."""
         previous = self.store.document("analysis", key)
         value = (
@@ -237,13 +255,166 @@ class MarketWork:
             )
         return result
 
+    def analyze_structure(
+        self,
+        position: VerticalSpread | CoveredCall,
+        underlying: Quote,
+        legs: dict[str, Quote],
+        now: datetime,
+    ) -> dict[str, Any]:
+        """Executable-side value plus net local Greeks/scenarios for a multi-leg position."""
+        assumptions = self.assumptions(now)
+        quotes = [legs[contract] for contract in position.legs]
+        as_of = min(quote.received_at for quote in quotes)
+        reason = next(
+            (r for quote in quotes if (r := quote_gate(underlying, quote, now)) is not None), None
+        )
+        result: dict[str, Any] = {
+            "position_inputs": position.analysis_identity,
+            "structure": position.structure,
+            "state": "research only",
+            "reason": reason,
+            "as_of": as_of.isoformat(),
+            "display_at": as_of.astimezone(DISPLAY_ZONE).isoformat(),
+            "source": "Tradier",
+            "legs": [
+                {"contract": q.symbol, "bid": q.bid, "ask": q.ask, "midpoint": q.midpoint}
+                for q in quotes
+            ],
+        }
+        if any(quote.bid is None or quote.ask is None for quote in quotes):
+            result.update(state="unavailable", reason="executable leg quotes unavailable")
+            return result
+        size = position.multiplier * position.size
+        if isinstance(position, VerticalSpread) and position.direction == "debit":
+            value = quotes[0].bid - quotes[1].ask  # type: ignore[operator]
+            result.update(
+                executable="sell-to-close credit",
+                value=round(value, 4),
+                pnl=round((value - position.basis) * size, 4),
+                return_pct=round((value / position.basis - 1) * 100, 4),
+            )
+        else:
+            close = (
+                quotes[1].ask - quotes[0].bid  # type: ignore[operator]
+                if isinstance(position, VerticalSpread)
+                else quotes[0].ask
+            )
+            assert close is not None
+            result.update(
+                executable="buy-to-close debit",
+                value=round(close, 4),
+                pnl=round((position.basis - close) * size, 4),
+                return_pct=round((1 - close / position.basis) * 100, 4),
+            )
+        try:
+            cutoff = self.exchange.option_close(position.symbol, position.expiry, expiry=True)
+        except CalendarUnavailable as error:
+            result.update(state="unavailable", reason=str(error))
+            return result
+        years = years_remaining(now, cutoff)
+        spot = underlying.last
+        if years == 0 or spot is None or spot <= 0:
+            result.update(state="unavailable", reason="model inputs unavailable or expired")
+            return result
+        strikes = (
+            (position.long_strike, position.short_strike)
+            if isinstance(position, VerticalSpread)
+            else (position.short_strike,)
+        )
+        leg_greeks: list[Greeks] = []
+        ivs: list[float] = []
+        for quote, strike in zip(quotes, strikes, strict=True):
+            iv = implied_volatility(
+                position.side,
+                quote.midpoint or 0,
+                spot,
+                strike,
+                years,
+                assumptions.rate,
+                assumptions.dividend_yield,
+            )
+            model = (
+                greeks(
+                    position.side,
+                    spot,
+                    strike,
+                    years,
+                    iv.value,
+                    assumptions.rate,
+                    assumptions.dividend_yield,
+                )
+                if iv.value is not None
+                else None
+            )
+            if iv.value is None or model is None:
+                result.update(state="unavailable", reason=iv.reason or "local Greeks unavailable")
+                return result
+            ivs.append(iv.value)
+            leg_greeks.append(model)
+        if isinstance(position, VerticalSpread):
+            net = spread_greeks(leg_greeks[0], leg_greeks[1])
+            projections = spread_scenarios(
+                position.side,
+                spot,
+                position.long_strike,
+                position.short_strike,
+                ivs[0],
+                ivs[1],
+                now,
+                cutoff,
+                rate=assumptions.rate,
+                dividend=assumptions.dividend_yield,
+                trading_sessions=position.projection == "trading",
+                shelf=position.shelf,
+            )
+        else:
+            share = Greeks(1.0, 0.0, 0.0, 0.0)
+            net = spread_greeks(share, leg_greeks[0])
+            projections = scenarios(
+                "call",
+                spot,
+                position.short_strike,
+                ivs[0],
+                now,
+                cutoff,
+                rate=assumptions.rate,
+                dividend=assumptions.dividend_yield,
+                trading_sessions=position.projection == "trading",
+                shelf=position.shelf,
+            )
+        result.update(
+            model=MODEL,
+            ivs=ivs,
+            greeks=asdict(net),
+            greeks_label=(
+                "net long minus short, per share"
+                if isinstance(position, VerticalSpread)
+                else "per share: 100 shares minus one short call"
+            ),
+            scenarios=jsonable_encoder([asdict(item) for item in projections]),
+            scenario_label=(
+                "net spread value per share"
+                if isinstance(position, VerticalSpread)
+                else "short call buyback per share"
+            ),
+            expiry_at=cutoff.isoformat(),
+        )
+        if result["reason"] is None:
+            result["reason"] = (
+                "fresh executable leg quotes; European-model approximation"
+                if capability_valid(self.store, self.config)
+                else "production capability unverified; research estimates only"
+            )
+        return result
+
     async def poll_positions(self, now: datetime) -> None:
         """Batch position quotes once; no replay of previous clock ticks."""
         rows = self.store.rows("SELECT * FROM positions WHERE closed=0")
         if not rows:
             return
-        positions = [(row["id"], Position.model_validate_json(row["body"])) for row in rows]
-        symbols = sorted({value for _, p in positions for value in (p.symbol, p.contract)})
+        positions = [(row["id"], parse_position(row["body"])) for row in rows]
+        symbols = sorted({value for _, p in positions for value in (p.symbol, *p.legs)})
         quotes: dict[str, Quote] = {}
         try:
             for index in range(0, len(symbols), 100):
@@ -255,19 +426,41 @@ class MarketWork:
             raise
         verified = capability_valid(self.store, self.config)
         for key, position in positions:
-            underlying, option = quotes[position.symbol], quotes[position.contract]
+            underlying = quotes[position.symbol]
+            if isinstance(position, Position):
+                option = quotes[position.contract]
+                self.store.put_document(
+                    "analysis",
+                    key,
+                    self.analyze(position, underlying, option, self.provider.clock()),
+                )
+                evaluate_position(
+                    self.store,
+                    key,
+                    underlying,
+                    option,
+                    self.provider.clock(),
+                    self.config,
+                    self.exchange,
+                    verified=verified,
+                )
+                continue
+            legs = {contract: quotes[contract] for contract in position.legs}
             self.store.put_document(
-                "analysis", key, self.analyze(position, underlying, option, self.provider.clock())
+                "analysis",
+                key,
+                self.analyze_structure(position, underlying, legs, self.provider.clock()),
             )
             evaluate_position(
                 self.store,
                 key,
                 underlying,
-                option,
+                None,
                 self.provider.clock(),
                 self.config,
                 self.exchange,
                 verified=verified,
+                legs=legs,
             )
 
     async def scan_symbol(self, symbol: str, now: datetime, *, daily: bool) -> None:
@@ -410,7 +603,14 @@ class MarketWork:
             strategy,
             self.exchange,
             production_capability=verified,
+            current_iv=comparable.iv,
         )
+        term = [
+            TermPoint((point.expiry - checked_at).total_seconds() / 86400, point.strike, point.iv)
+            for point in points
+        ]
+        iv14 = tenor_iv(term, underlying.last, 14)
+        iv45 = tenor_iv(term, underlying.last, 45)
         rv20, rv20_reason = realized_volatility(history, 20)
         rv60, rv60_reason = realized_volatility(history, 60)
         candidates = {candidate.contract for candidate in scan.candidates}
@@ -438,5 +638,104 @@ class MarketWork:
             "current_iv": comparable.iv,
             "iv_reason": comparable.reason,
             "daily_capture": captured,
+            "spot": underlying.last,
+            "iv14": iv14.value,
+            "iv14_reason": iv14.reason,
+            "iv45": iv45.value,
+            "iv45_reason": iv45.reason,
+            "backwardation": backwardation(iv14, iv45),
         }
-        self.store.put_document("scan", symbol, jsonable_encoder(result))
+        encoded = jsonable_encoder(result)
+        self.store.put_document("scan", symbol, encoded)
+        if scan.eligible and scan.candidates:
+            self.create_ticket(symbol, encoded, checked_at)
+
+    def create_ticket(self, symbol: str, scan: dict[str, Any], now: datetime) -> str | None:
+        """Persist one ENTRY_READY snapshot and its outbox alert in a single transaction."""
+        try:
+            expires = self.exchange.option_close(symbol, now.astimezone(NEW_YORK).date())
+        except CalendarUnavailable:
+            return None
+        top = scan["candidates"][0]
+        signals = scan.get("signals") or {}
+        assumptions = self.assumptions(now)
+        model: dict[str, Any] | None = None
+        projections: list[dict[str, Any]] | None = None
+        spot = scan.get("spot")
+        try:
+            cutoff = self.exchange.option_close(
+                symbol, date.fromisoformat(top["expiry"]), expiry=True
+            )
+        except CalendarUnavailable:
+            cutoff = None
+        if cutoff is not None and spot:
+            years = years_remaining(now, cutoff)
+            local = greeks(
+                "call",
+                spot,
+                top["strike"],
+                years,
+                top["iv"],
+                assumptions.rate,
+                assumptions.dividend_yield,
+            )
+            model = asdict(local) if local else None
+            projections = jsonable_encoder(
+                [
+                    asdict(item)
+                    for item in scenarios(
+                        "call",
+                        spot,
+                        top["strike"],
+                        top["iv"],
+                        now,
+                        cutoff,
+                        rate=assumptions.rate,
+                        dividend=assumptions.dividend_yield,
+                        shelf=signals.get("hvn"),
+                    )
+                ]
+            )
+        body = jsonable_encoder(
+            {
+                "schema_version": 1,
+                "structure": "long",
+                "symbol": symbol,
+                "at": now,
+                "spot": scan.get("spot"),
+                "drawdown": scan.get("drawdown"),
+                "reference_day": scan.get("reference_day"),
+                "signals": signals,
+                "shelf": signals.get("hvn"),
+                "poc": signals.get("poc"),
+                "technical_stop": signals.get("technical_stop"),
+                "candidate": top,
+                "alternatives": scan["candidates"][1:3],
+                "current_iv": scan.get("current_iv"),
+                "rv20": scan.get("rv20"),
+                "iv14": scan.get("iv14"),
+                "iv45": scan.get("iv45"),
+                "backwardation": scan.get("backwardation"),
+                "filters": scan.get("filters"),
+                "greeks": model,
+                "scenarios": projections,
+                "model": MODEL,
+                "valid_until": scan.get("valid_until"),
+            }
+        )
+        summary = (
+            f"{symbol} {top['expiry']} {top['strike']:g} call near "
+            f"{top['entry_midpoint']:g} (delta {top['delta']:.2f})"
+        )
+        with self.store.transaction() as connection:
+            ticket_id = insert_ticket(connection, symbol, body, now, expires)
+            if ticket_id is not None:
+                enqueue_ticket(
+                    connection,
+                    ticket_id=ticket_id,
+                    summary=summary,
+                    now=now,
+                    expires=expires,
+                    config=self.config,
+                )
+        return ticket_id

@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
@@ -11,8 +12,8 @@ from functools import partial
 from swings.calendar import NEW_YORK, CalendarUnavailable, Exchange, quote_gate
 from swings.config import Config
 from swings.market import Quote
-from swings.models import Position
-from swings.pricing import position_levels
+from swings.models import AnyPosition, CoveredCall, Position, VerticalSpread, parse_position
+from swings.pricing import credit_levels, position_levels
 from swings.state import Store, encode
 
 
@@ -24,8 +25,21 @@ class Evaluation:
     price_reason: str | None
 
 
+UUID_PATH = r"/(?:tickets|positions)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+
+def app_link(config: Config) -> str:
+    """The static application origin that alerts may link to."""
+    return (
+        "https://swings-staging.abelnhome.com"
+        if config.environment == "staging"
+        else "https://swings.abelnhome.com"
+    )
+
+
 def sanitize_text(text: str, *, app_link: str) -> str:
-    """Neutralize mentions and non-static links, remove controls and cap UTF-16 units."""
+    """Neutralize mentions and non-application links, remove controls and cap UTF-16 units."""
+    allowed = re.compile(re.escape(app_link) + f"(?:{UUID_PATH})?")
     clean = "".join(
         char
         for char in text
@@ -33,7 +47,7 @@ def sanitize_text(text: str, *, app_link: str) -> str:
     )
     clean = re.sub(
         r"(?i)\b(?:[a-z][a-z0-9+.-]*://|www\.|discord\.gg/)\S+",
-        lambda match: match[0] if match[0] == app_link else "[link removed]",
+        lambda match: match[0] if allowed.fullmatch(match[0]) else "[link removed]",
         clean,
     )
     clean = re.sub(r"@(?!\u200b)", "@\u200b", clean)
@@ -51,7 +65,7 @@ def _transition(
     *,
     key: str,
     version: int,
-    position: Position,
+    position: AnyPosition,
     rule: str,
     condition: bool,
     recovered: bool,
@@ -75,16 +89,13 @@ def _transition(
         event_id = f"{config.environment}:{uuid.uuid4()}"
         expires = now + timedelta(hours=24) if rule == "dte" else now + timedelta(minutes=30)
         observation = "current condition" if prior is None else "crossing"
-        app_link = (
-            "https://swings-staging.abelnhome.com"
-            if config.environment == "staging"
-            else "https://swings.abelnhome.com"
-        )
+        link = app_link(config)
+        target = link if isinstance(position, Position) else f"{link}/positions/{key}"
         text = sanitize_text(
-            f"{position.symbol} {position.expiry} {position.strike:g} {position.side}: "
+            f"{position.label}: "
             f"{rule} {observation}; threshold {threshold:g}, indicative observed {observed:g}. "
-            f"Tradier as-of {as_of.isoformat()}. Research alert, not an order. {app_link}",
-            app_link=app_link,
+            f"Tradier as-of {as_of.isoformat()}. Research alert, not an order. {target}",
+            app_link=link,
         )
         body = encode(
             {
@@ -121,6 +132,41 @@ def _transition(
     return count
 
 
+def enqueue_ticket(
+    connection: sqlite3.Connection,
+    *,
+    ticket_id: str,
+    summary: str,
+    now: datetime,
+    expires: datetime,
+    config: Config,
+) -> str:
+    """Insert one deduplicated ENTRY_READY outbox event inside the ticket transaction."""
+    event_id = f"{config.environment}:{uuid.uuid4()}"
+    link = app_link(config)
+    text = sanitize_text(
+        f"ENTRY_READY {summary}. Research ticket, not an order; verify in the broker. "
+        f"{link}/tickets/{ticket_id}",
+        app_link=link,
+    )
+    body = encode(
+        {
+            "schema_version": 1,
+            "event_id": event_id,
+            "occurred_at": now.isoformat(),
+            "expires_at": expires.isoformat(),
+            "environment": config.environment,
+            "text": text,
+        }
+    )
+    connection.execute(
+        "INSERT INTO outbox(event_id,ticket_id,rule,body,created_at,expires_at,next_attempt) "
+        "VALUES(?,?,'entry_ready',?,?,?,?)",
+        (event_id, ticket_id, body, now.isoformat(), expires.isoformat(), now.isoformat()),
+    )
+    return event_id
+
+
 def evaluate_position(
     store: Store,
     key: str,
@@ -132,17 +178,27 @@ def evaluate_position(
     *,
     verified: bool,
     reminders_only: bool = False,
+    legs: Mapping[str, Quote] | None = None,
 ) -> Evaluation:
-    """Commit valid current-condition/crossing transitions with their outbox insertion."""
+    """Commit valid current-condition/crossing transitions with their outbox insertion.
+
+    Single-leg positions take their quote as ``option``; multi-leg positions take ``legs``
+    keyed by OCC contract, and every leg must pass the same quote gate.
+    """
     events = 0
     price_reason = None
     with store.transaction() as connection:
         row = connection.execute("SELECT * FROM positions WHERE id=?", (key,)).fetchone()
         if row is None or row["closed"]:
             return Evaluation(0, "position missing or closed")
-        position = Position.model_validate_json(row["body"])
+        position = parse_position(row["body"])
         if not position.rules.enabled:
             return Evaluation(0, "position rules disabled")
+        quotes = (
+            [option]
+            if isinstance(position, Position)
+            else [(legs or {}).get(contract) for contract in position.legs]
+        )
         try:
             cutoff = exchange.option_close(position.symbol, position.expiry, expiry=True)
         except CalendarUnavailable as error:
@@ -175,51 +231,33 @@ def evaluate_position(
             price_reason = "production-data capability unverified"
         elif not exchange.is_open(now, position.symbol):
             price_reason = "supported regular session closed"
-        elif underlying is None or option is None:
-            price_reason = "current quote pair unavailable"
-        elif option.symbol != position.contract:
+        elif underlying is None or any(quote is None for quote in quotes):
+            price_reason = (
+                "current quote pair unavailable"
+                if isinstance(position, Position)
+                else "current leg quotes unavailable"
+            )
+        elif any(
+            quote is not None and quote.symbol != contract
+            for quote, contract in zip(quotes, position.legs, strict=True)
+        ):
             price_reason = "position/quote contract mismatch"
-        elif option.environment != "production":
+        elif any(quote is not None and quote.environment != "production" for quote in quotes):
             price_reason = "production data unavailable"
         else:
-            price_reason = quote_gate(underlying, option, now)
+            price_reason = next(
+                (
+                    reason
+                    for quote in quotes
+                    if quote is not None
+                    and (reason := quote_gate(underlying, quote, now)) is not None
+                ),
+                None,
+            )
         if price_reason is None:
-            assert underlying is not None and option is not None and option.bid is not None
-            first, second, loss = position_levels(
-                position.entry_cost,
-                first=rules.profit_first,
-                second=rules.profit_second,
-                loss=rules.loss_fraction,
-            )
-            recovery = position.entry_cost * rules.hysteresis
-            for name, threshold in (("profit_first", first), ("profit_second", second)):
-                events += transition(
-                    rule=name,
-                    condition=option.bid >= threshold,
-                    recovered=option.bid <= threshold - recovery,
-                    threshold=threshold,
-                    observed=option.bid,
-                    as_of=option.bid_at or now,
-                )
-            events += transition(
-                rule="premium_loss",
-                condition=option.bid <= loss,
-                recovered=option.bid >= loss + recovery,
-                threshold=loss,
-                observed=option.bid,
-                as_of=option.bid_at or now,
-            )
-            if rules.technical_stop is not None:
-                spot = underlying.last
-                if spot is not None and spot > 0:
-                    events += transition(
-                        rule="underlying_stop",
-                        condition=spot <= rules.technical_stop,
-                        recovered=spot >= rules.technical_stop * (1 + rules.hysteresis),
-                        threshold=rules.technical_stop,
-                        observed=spot,
-                        as_of=underlying.trade_at or now,
-                    )
+            assert underlying is not None
+            gated = [quote for quote in quotes if quote is not None]
+            events += _price_rules(position, underlying, gated, transition, now)
         prior_monitor = connection.execute(
             "SELECT body FROM documents WHERE kind='monitor' AND key=?", (key,)
         ).fetchone()
@@ -243,6 +281,99 @@ def evaluate_position(
     return Evaluation(events, price_reason)
 
 
+def _price_rules(
+    position: AnyPosition,
+    underlying: Quote,
+    quotes: list[Quote],
+    transition: partial[int],
+    now: datetime,
+) -> int:
+    """Executable-side premium rules per structure, then the underlying technical stop."""
+    rules, events = position.rules, 0
+    as_of = max((quote.received_at for quote in quotes), default=now)
+    if isinstance(position, Position) or (
+        isinstance(position, VerticalSpread) and position.direction == "debit"
+    ):
+        if isinstance(position, Position):
+            value, as_of = quotes[0].bid, quotes[0].bid_at or now
+        else:
+            value = quotes[0].bid - quotes[1].ask  # type: ignore[operator]
+        assert value is not None
+        first, second, loss = position_levels(
+            position.basis,
+            first=rules.profit_first,
+            second=rules.profit_second,
+            loss=rules.loss_fraction,
+        )
+        recovery = position.basis * rules.hysteresis
+        for name, threshold in (("profit_first", first), ("profit_second", second)):
+            events += transition(
+                rule=name,
+                condition=value >= threshold,
+                recovered=value <= threshold - recovery,
+                threshold=threshold,
+                observed=value,
+                as_of=as_of,
+            )
+        events += transition(
+            rule="premium_loss",
+            condition=value <= loss,
+            recovered=value >= loss + recovery,
+            threshold=loss,
+            observed=value,
+            as_of=as_of,
+        )
+    else:
+        if isinstance(position, VerticalSpread):
+            close = quotes[1].ask - quotes[0].bid  # type: ignore[operator]
+        else:
+            close = quotes[0].ask
+        assert close is not None
+        credit = position.basis
+        first, second, loss = credit_levels(
+            credit, first=rules.credit_first, second=rules.credit_second, loss=rules.credit_loss
+        )
+        recovery = credit * rules.hysteresis
+        for name, threshold in (("profit_first", first), ("profit_second", second)):
+            events += transition(
+                rule=name,
+                condition=close <= threshold,
+                recovered=close >= threshold + recovery,
+                threshold=threshold,
+                observed=close,
+                as_of=as_of,
+            )
+        events += transition(
+            rule="premium_loss",
+            condition=close >= loss,
+            recovered=close <= loss - recovery,
+            threshold=loss,
+            observed=close,
+            as_of=as_of,
+        )
+    spot = underlying.last
+    if isinstance(position, CoveredCall) and spot is not None and spot > 0:
+        level = position.short_strike * 0.99
+        events += transition(
+            rule="roll",
+            condition=spot >= level,
+            recovered=spot < level * (1 - rules.hysteresis),
+            threshold=level,
+            observed=spot,
+            as_of=underlying.trade_at or now,
+        )
+    if rules.technical_stop is not None and spot is not None and spot > 0:
+        events += transition(
+            rule="underlying_stop",
+            condition=spot <= rules.technical_stop,
+            recovered=spot >= rules.technical_stop * (1 + rules.hysteresis),
+            threshold=rules.technical_stop,
+            observed=spot,
+            as_of=underlying.trade_at or now,
+        )
+    return events
+
+
 def expire_events(store: Store, now: datetime) -> None:
     """Expire unsent events independently of the market polling cadence."""
     with store.transaction() as connection:
@@ -259,12 +390,20 @@ def event_relevance(
     """Recheck position/version/expiry immediately before each external send attempt."""
     if datetime.fromisoformat(event["expires_at"]) <= now:
         return "event expired"
+    ticket_id = event["ticket_id"]
+    if ticket_id is not None:
+        tickets = store.rows("SELECT status,expires_at FROM tickets WHERE id=?", (ticket_id,))
+        if not tickets or tickets[0]["status"] != "ENTRY_READY":
+            return "ticket no longer actionable"
+        if datetime.fromisoformat(tickets[0]["expires_at"]) <= now:
+            return "ticket expired"
+        return None
     if event["position_id"] is None:
         return None
     rows = store.rows("SELECT * FROM positions WHERE id=?", (event["position_id"],))
     if not rows or rows[0]["closed"] or rows[0]["version"] != event["version"]:
         return "position closed, missing or rule version changed"
-    position = Position.model_validate_json(rows[0]["body"])
+    position = parse_position(rows[0]["body"])
     if not position.rules.enabled:
         return "position rules disabled"
     try:

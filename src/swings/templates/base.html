@@ -11,7 +11,7 @@
 <header>
   <strong>Swings</strong> <span class="badge">{{ environment }}</span>
   {% if user %}
-  <nav aria-label="Main"><a href="/">Positions</a><a href="/scanner">Scanner</a><a href="/settings">Settings</a><a href="/diagnostics">Diagnostics</a></nav>
+  <nav aria-label="Main"><a href="/">Positions</a><a href="/tickets">Tickets</a><a href="/journal">Journal</a><a href="/earnings">Earnings</a><a href="/scanner">Scanner</a><a href="/settings">Settings</a><a href="/diagnostics">Diagnostics</a></nav>
   <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Log out</button></form>
   {% endif %}
 </header>

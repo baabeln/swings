@@ -4,7 +4,7 @@ import math
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 import numpy as np
 from dateutil.relativedelta import relativedelta
@@ -20,6 +20,15 @@ from swings.calendar import (
 from swings.market import Quote, number
 from swings.models import Strategy
 from swings.pricing import greeks, implied_volatility, years_remaining
+from swings.signals import (
+    flush_low,
+    half_life,
+    iv_dislocation,
+    sigma_washout_threshold,
+    sma_zscore,
+    technical_stop,
+    volume_profile,
+)
 from swings.state import Store, encode
 
 IV_METHOD = "tradier-production-bsm-atm-call-30-calendar-day-v1"
@@ -453,6 +462,67 @@ class FilterResult:
 
 
 @dataclass(frozen=True)
+class Signals:
+    """Mean-reversion context recorded with every scan; unavailable values carry reasons."""
+
+    zscore: float | None
+    sigma_threshold: float | None
+    half_life: float | None
+    half_life_ok: bool | None
+    poc: float | None
+    hvn: float | None
+    flush_low: float | None
+    technical_stop: float | None
+    rv20: float | None
+    iv_dislocation: float | None
+    reasons: dict[str, str]
+
+
+def mean_reversion(
+    history: History, spot: float | None, current_iv: float | None, strategy: Strategy
+) -> Signals:
+    """Compute the pure signal set from validated completed bars and current comparable IV."""
+    bars = () if history.rejection else history.bars
+    reasons: dict[str, str] = {}
+    if history.rejection:
+        reasons["history"] = history.rejection
+    price = spot if spot is not None and spot > 0 else math.nan
+    zscore = sma_zscore(bars, price)
+    threshold = sigma_washout_threshold(bars, strategy.washout_sigma or 0)
+    life = half_life(bars)
+    profile = volume_profile(bars, price)
+    low = flush_low(bars)
+    rv20, rv20_reason = realized_volatility(history, 20)
+    dislocation = iv_dislocation(current_iv, rv20)
+    for name, reason in (
+        ("zscore", zscore.reason),
+        ("sigma_threshold", threshold.reason),
+        ("half_life", life.reason),
+        ("profile", profile.reason),
+        ("flush_low", low.reason),
+        ("rv20", rv20_reason),
+        ("iv_dislocation", dislocation.reason),
+    ):
+        if reason:
+            reasons[name] = reason
+    if strategy.washout_sigma is None:
+        reasons["sigma_threshold"] = "volatility-scaled washout disabled"
+    return Signals(
+        zscore.value,
+        threshold.value if strategy.washout_sigma is not None else None,
+        life.value,
+        None if life.value is None else life.value <= strategy.max_half_life,
+        profile.poc,
+        profile.hvn,
+        low.value,
+        technical_stop(low.value),
+        rv20,
+        dislocation.value,
+        reasons,
+    )
+
+
+@dataclass(frozen=True)
 class Scan:
     """Explain every prerequisite even when another filter already excludes the symbol."""
 
@@ -464,6 +534,13 @@ class Scan:
     eligible: bool
     drawdown: float | None
     reference_day: date | None
+    signals: Signals | None = None
+
+
+def _either(*statuses: str) -> Literal["pass", "fail", "unavailable"]:
+    if "pass" in statuses:
+        return "pass"
+    return "fail" if "fail" in statuses else "unavailable"
 
 
 def screen(
@@ -479,8 +556,13 @@ def screen(
     *,
     production_capability: bool,
     price_increment: float | None = None,
+    current_iv: float | None = None,
 ) -> Scan:
-    """Explain washout/rank/earnings/session filters before any eligible candidate claim."""
+    """Explain washout/IV/earnings/session filters before any eligible candidate claim.
+
+    Washout passes on the fixed threshold or the volatility-scaled threshold; the IV filter
+    passes on custom rank or on IV30 minus RV20 premium. Disabled alternatives never pass.
+    """
     previous = exchange.expected_sessions(
         now.date() - timedelta(days=14), now.astimezone(NEW_YORK).date() - timedelta(days=1)
     )
@@ -488,6 +570,7 @@ def screen(
     reference = next((bar.close for bar in history.bars if bar.day == reference_day), None)
     spot = underlying.last
     drawdown = spot / reference - 1 if spot is not None and spot > 0 and reference else None
+    signals = mean_reversion(history, spot, current_iv, strategy)
     filters = []
     if history.rejection or drawdown is None:
         filters.append(
@@ -498,23 +581,36 @@ def screen(
             )
         )
     else:
-        filters.append(
-            FilterResult(
-                "two-session washout",
-                "pass" if drawdown <= strategy.washout + 1e-12 else "fail",
-                f"{drawdown:.2%} versus {reference_day}; threshold {strategy.washout:.2%}",
-            )
-        )
+        fixed = "pass" if drawdown <= strategy.washout + 1e-12 else "fail"
+        reason = f"{drawdown:.2%} versus {reference_day}; threshold {strategy.washout:.2%}"
+        if signals.sigma_threshold is not None:
+            scaled = "pass" if drawdown <= signals.sigma_threshold + 1e-12 else "fail"
+            reason += f"; or volatility-scaled {signals.sigma_threshold:.2%}"
+        else:
+            scaled = "unavailable"
+            reason += f"; volatility-scaled {signals.reasons['sigma_threshold']}"
+        filters.append(FilterResult("two-session washout", _either(fixed, scaled), reason))
     rank_status = (
         "unavailable"
         if context.rank is None
         else ("pass" if context.rank + 1e-10 >= strategy.iv_rank else "fail")
     )
+    rank_reason = context.reason or f"rank {context.rank:.2f}; threshold {strategy.iv_rank:.2f}"
+    if strategy.iv_premium is None:
+        premium_status, premium_reason = "unavailable", "IV premium alternative disabled"
+    elif signals.iv_dislocation is None:
+        premium_status = "unavailable"
+        premium_reason = f"IV premium {signals.reasons['iv_dislocation']}"
+    else:
+        premium_status = "pass" if signals.iv_dislocation + 1e-12 >= strategy.iv_premium else "fail"
+        premium_reason = (
+            f"IV30 - RV20 {signals.iv_dislocation:.4f}; threshold {strategy.iv_premium:.4f}"
+        )
     filters.append(
         FilterResult(
             "custom six-month IV rank",
-            cast(Literal["pass", "fail", "unavailable"], rank_status),
-            context.reason or f"rank {context.rank:.2f}; threshold {strategy.iv_rank:.2f}",
+            _either(rank_status, premium_status),
+            f"{rank_reason}; or {premium_reason}",
         )
     )
     exclusion = earnings.exclusion(underlying.symbol, now) if earnings else "earnings unknown"
@@ -551,4 +647,5 @@ def screen(
         bool(candidates) and all(item.status == "pass" for item in filters),
         drawdown,
         reference_day,
+        signals,
     )

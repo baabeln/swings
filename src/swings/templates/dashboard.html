@@ -1,15 +1,30 @@
 {% extends "base.html" %}
 {% block content %}
-<h1>Manual long-option positions</h1>
+<h1>Positions</h1>
 <div class="notice" role="status">Tradier: {{ provider }}. Polling: {{ "enabled" if polling else "paused" }}. Notifications: {{ "enabled" if notifications else "disabled" }}.</div>
-<p><a class="button" href="/positions/new">Add position</a></p>
+{% if open_tickets %}<div class="notice" role="status"><strong>ENTRY_READY:</strong> {% for t in open_tickets %}<a href="/tickets/{{ t.id }}">{{ t.symbol }}</a> (expires {{ t.expires_at | when }}){% if not loop.last %}, {% endif %}{% endfor %}</div>{% endif %}
+{% if earnings_attention %}<div class="notice" role="status"><strong>Earnings knowledge:</strong> {% for row in earnings_attention %}{{ row.symbol }} {{ row.status }}{% if not loop.last %}, {% endif %}{% endfor %}. <a href="/earnings">Refresh earnings</a></div>{% endif %}
+<p><a class="button" href="/positions/new">Add long option</a> <a class="button" href="/structures/new">Add spread or covered call</a></p>
 <form method="post" action="/refresh"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Request bounded market refresh</button></form>
 <p>Watchlist: {{ watchlist | join(", ") }}. Entry cost never changes when quotes refresh.</p>
 {% for item in positions %}
 {% set p = item.position %}{% set a = item.analysis %}
+{% if p.structure != "long" %}
+<article class="card position-card">
+  <h2><a href="/positions/{{ item.id }}">{{ p.label }}</a></h2>
+  <p class="field-help">{{ p.legs | join(" / ") }} · rule version {{ item.version }}</p>
+  <dl class="facts">
+    <dt>Size</dt><dd>{{ p.size }} × {{ p.multiplier }}</dd>
+    <dt>{{ "Net debit" if p.structure == "vertical" and p.direction == "debit" else "Credit received" }}</dt><dd>{{ p.basis | money(exact=true) }}/share</dd>
+    {% if a and a.value is defined %}<dt>Executable {{ a.executable }}</dt><dd>{{ a.value | money }}/share; P/L {{ a.pnl | money(signed=true) }} ({{ a.return_pct | percent(signed=true) }})</dd>{% endif %}
+  </dl>
+  {% if a %}<p role="status" class="notice"><strong>{{ a.state | capitalize }}:</strong> {{ a.reason or "dated model estimates" }} · checked {{ (a.display_at or a.as_of) | when }}</p>{% else %}<p role="status">Market analysis unavailable: no captured observation.</p>{% endif %}
+  <p><a href="/positions/{{ item.id }}">Exit plan, Greeks and close</a></p>
+</article>
+{% else %}
 {% set cost_basis = p.entry_cost * p.multiplier * p.quantity %}
 <article class="card position-card">
-  <h2>{{ p.symbol }} {{ p.expiry.strftime("%b %d, %Y") }} {{ p.strike | money }} {{ p.side }}</h2>
+  <h2><a href="/positions/{{ item.id }}">{{ p.symbol }} {{ p.expiry.strftime("%b %d, %Y") }} {{ p.strike | money }} {{ p.side }}</a></h2>
   <p class="field-help">{{ p.contract }} · rule version {{ item.version }}</p>
 
   <div class="sections">
@@ -75,9 +90,11 @@
   {% endif %}
   {% else %}<p role="status">Market analysis unavailable: no captured observation. Your entered position is saved.</p>{% endif %}
   <div class="form-actions">
+    <a href="/positions/{{ item.id }}">Exit plan and record exit</a>
     <a href="/positions/{{ item.id }}/edit">Edit position and rules</a>
     <form method="post" action="/positions/{{ item.id }}/close"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Close position</button></form>
   </div>
 </article>
+{% endif %}
 {% else %}<p>No active positions. Enter a standard long call or put manually; holdings are never imported.</p>{% endfor %}
 {% endblock %}
